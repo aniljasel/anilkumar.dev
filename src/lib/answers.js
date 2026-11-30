@@ -20,7 +20,7 @@ const INTENTS = [
   },
   {
     keys: ['vefogix studio', 'desktop', 'studio', 'electron', 'windows', 'report', 'python', 'suite'],
-    answer: () => `${STUDIO.name} is a ${STUDIO.kind} Anil built for the Vefogix SEO team at ${COMPANY.name}. ${STUDIO.summary} Tool groups: ${STUDIO.sections.slice(0, 5).map((s) => s.title).join(', ')}.`,
+    answer: () => `${STUDIO.name} is a ${STUDIO.kind} Anil built for the SEO team in his current job. ${STUDIO.summary} Tool groups: ${STUDIO.sections.slice(0, 5).map((s) => s.title).join(', ')}.`,
   },
   {
     keys: ['extension', 'chrome', 'browser', 'plugin', 'addon'],
@@ -39,8 +39,8 @@ const INTENTS = [
     answer: () => `Anil's main projects: ${FLAGSHIP.map((p) => p.name).join(', ')}, plus ${EXTENSIONS.length} Chrome extensions and ${WEB_TOOL_LIST.length} more web tools, ${ALL_PROJECTS.length} projects in all. See ${PROFILE.site}/projects`,
   },
   {
-    keys: ['experience', 'job', 'company', 'apex', 'vefogix', 'role', 'current', 'promot', 'career'],
-    answer: () => `${EXPERIENCE.map((j) => `${j.role} at ${j.org} (${j.period})`).join('; ')}. ${COMPANY.name} also runs ${COMPANY.vefogix}, ${COMPANY.vefogixAbout}.`,
+    keys: ['experience', 'job', 'company', 'apex', 'role', 'current', 'promot', 'career'],
+    answer: () => `${EXPERIENCE.map((j) => `${j.role} at ${j.org} (${j.period})`).join('; ')}. He was promoted to Automation Specialist within four months.`,
   },
   {
     keys: ['skill', 'stack', 'tech', 'language', 'react', 'node', 'next', 'framework', 'know'],

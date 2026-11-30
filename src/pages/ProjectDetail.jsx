@@ -5,7 +5,6 @@ import ProjectCard, { projectImage } from '../components/ProjectCard'
 import { FlagshipVisual } from '../components/Visuals'
 import { Chip, Container, cx, Meta, Reveal } from '../components/ui'
 import { ALL_PROJECTS, findProject, WEB_GROUPS } from '../data/projects'
-import { COMPANY } from '../data/profile'
 import { usePageMeta } from '../lib/meta'
 import { projectIcon } from '../lib/icons'
 import NotFound from './NotFound'
@@ -97,16 +96,9 @@ export default function ProjectDetail() {
       </PageHeader>
 
       <Container className="space-y-16 pb-24">
-        {!earlier && (
-          <Reveal className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-muted">
-            <span>
-              Built at {COMPANY.name} for the{' '}
-              <a href={COMPANY.vefogixUrl} target="_blank" rel="noopener noreferrer" className="text-fg underline decoration-line-strong underline-offset-4 hover:decoration-accent-ink">Vefogix</a>{' '}
-              SEO and link-building team
-            </span>
-            {parent && (
-              <span>Part of <Link to={`/projects/${parent.slug}`} className="text-fg underline decoration-line-strong underline-offset-4 hover:decoration-accent-ink">{parent.name}</Link></span>
-            )}
+        {parent && (
+          <Reveal className="text-sm text-muted">
+            Part of <Link to={`/projects/${parent.slug}`} className="text-fg underline decoration-line-strong underline-offset-4 hover:decoration-accent-ink">{parent.name}</Link>
           </Reveal>
         )}
 

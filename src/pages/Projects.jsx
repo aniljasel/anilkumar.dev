@@ -5,7 +5,7 @@ import PageHeader from '../components/PageHeader'
 import ProjectCard from '../components/ProjectCard'
 import { FlagshipVisual } from '../components/Visuals'
 import { Container, cx, EASE } from '../components/ui'
-import { ALL_PROJECTS, CONTEXT, FILTERS, FLAGSHIP } from '../data/projects'
+import { ALL_PROJECTS, FILTERS, FLAGSHIP } from '../data/projects'
 import { usePageMeta } from '../lib/meta'
 import { Link } from 'react-router-dom'
 import { ArrowRightIcon } from '@phosphor-icons/react'
@@ -25,7 +25,7 @@ export default function Projects() {
     <>
       <PageHeader
         title="Projects"
-        intro={`${ALL_PROJECTS.length} projects: a desktop suite, an AI agent, a web platform with its tools, Chrome extensions, and the web apps I built before. ${CONTEXT}, except the earlier web apps.`}
+        intro={`${ALL_PROJECTS.length} projects: a desktop suite, an AI agent, a web platform with its tools, Chrome extensions, and the web apps I built before.`}
         crumbs={[{ label: 'Projects' }]}
       />
 

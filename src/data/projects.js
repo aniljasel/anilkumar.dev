@@ -1,8 +1,6 @@
 // Every project on the site. Facts come from each project's own source code, manifests and READMEs.
 // Plain data (no JSX) so the AI chat (api/chat.js) can import it too.
 
-export const CONTEXT = 'Built at Apex Web Cube for the Vefogix SEO and link-building team'
-
 export const FILTERS = [
   { id: 'all', label: 'All' },
   { id: 'flagship', label: 'Flagship' },
@@ -225,9 +223,9 @@ const WEB_TOOLS = [
   webTool('gmb-manager', 'GMB Manager', 'Local SEO', 'Reviews, posts and reports on autopilot',
     'Connect Google Business Profiles to reply to reviews with AI drafts, schedule posts, and send monthly performance reports, with new-review email alerts that run in the cloud around the clock.',
     ['AI review replies', 'Scheduled posts', 'Monthly email reports']),
-  webTool('domain-listing-comparator', 'Domain Listing Comparator', 'Off-page', 'Compare Vefogix with any public competitor',
-    'Upload a Vefogix CSV or Excel export and fetch listings from any public competitor table or data feed. Domains are matched automatically, price and authority metrics compared, and the result exported as a spreadsheet.',
-    ['Vefogix CSV and Excel import', 'Any public table or data feed', 'Domain matching, CSV and Excel export']),
+  webTool('domain-listing-comparator', 'Domain Listing Comparator', 'Off-page', 'Compare marketplace listings with any public competitor',
+    'Upload a marketplace CSV or Excel export and fetch listings from any public competitor table or data feed. Domains are matched automatically, price and authority metrics compared, and the result exported as a spreadsheet.',
+    ['CSV and Excel import', 'Any public table or data feed', 'Domain matching, CSV and Excel export']),
   webTool('contact-details-finder-web', 'Contact Details Finder (web)', 'Off-page', 'Bulk emails, phones and social profiles',
     "Paste a list of domains and get each site's emails, phone numbers, WhatsApp, social profiles and contact page. The same engine as the Chrome extension, running on the server with SSRF-safe fetching.",
     ['Emails, phones, WhatsApp and socials', 'Excel and CSV export', 'Same engine as the extension']),

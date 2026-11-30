@@ -62,7 +62,7 @@ export default function Footer() {
             <span className="text-lg font-semibold tracking-tight">{PROFILE.name}</span>
           </Link>
           <p className="mt-4 max-w-[34ch] leading-relaxed text-muted">
-            Automation Specialist at Apex Web Cube. I build desktop apps, web platforms, Chrome extensions and AI assistants for SEO teams.
+            Automation Specialist in Jaipur. I build desktop apps, web platforms, Chrome extensions and AI assistants for SEO teams.
           </p>
           <ul className="mt-6 flex flex-wrap gap-2">
             {SOCIAL.map(({ label, href, icon: Icon }) => (

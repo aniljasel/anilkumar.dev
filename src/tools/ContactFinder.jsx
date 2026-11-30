@@ -10,7 +10,7 @@ import { Button, cx, Meta } from '../components/ui'
 // Live demo of Contact Details Finder. Each domain is scanned on the server (api/contact-finder.js)
 // by the extension's own engine; the browser cannot read other sites itself (CORS).
 const MAX_DOMAINS = 5
-const SAMPLES = ['vefogix.com', 'apexwebcube.com']
+const SAMPLES = ['moz.com', 'hubspot.com']
 
 const SOCIALS = [
   ['facebook', 'Facebook', FacebookLogoIcon], ['instagram', 'Instagram', InstagramLogoIcon], ['linkedin', 'LinkedIn', LinkedinLogoIcon],

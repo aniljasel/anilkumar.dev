@@ -27,9 +27,6 @@ export const PROFILE = {
 export const COMPANY = {
   name: 'Apex Web Cube',
   city: 'Jaipur',
-  vefogix: 'Vefogix.com',
-  vefogixUrl: 'https://www.vefogix.com/',
-  vefogixAbout: "Apex Web Cube's US-registered guest-post and link-building marketplace",
 }
 
 // Verified counts (from the code, not estimates).
@@ -49,7 +46,7 @@ export const EXPERIENCE = [
     points: [
       'Build and manage custom automation tools based on the needs of different employees and teams.',
       'Automate On-Page and Off-Page SEO tasks, helping the team save time, improve accuracy and increase production.',
-      'Built Vefogix Studio (a 25-tool Windows desktop suite with the Vex AI assistant), Vefogix Studio Web (17 web tools) and 6 Chrome extensions for the Vefogix SEO and link-building team.',
+      'Built Vefogix Studio (a 25-tool Windows desktop suite with the Vex AI assistant), Vefogix Studio Web (17 web tools) and 6 Chrome extensions for the SEO and link-building team.',
     ],
     built: ['vefogix-studio', 'vex-ai', 'vefogix-studio-web', 'contact-details-finder', 'reply-drafter-ai', 'index-checker'],
   },

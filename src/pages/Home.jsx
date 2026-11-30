@@ -6,8 +6,8 @@ import ProjectCard from '../components/ProjectCard'
 import { FlagshipVisual } from '../components/Visuals'
 import LogoMarquee from '../components/LogoMarquee'
 import { Chip, cx, Meta, Reveal, Section, SectionTitle } from '../components/ui'
-import { CONTEXT, EXTENSIONS, FLAGSHIP, WEB_TOOL_LIST } from '../data/projects'
-import { CERTIFICATES, COMPANY, EXPERIENCE } from '../data/profile'
+import { EXTENSIONS, FLAGSHIP, WEB_TOOL_LIST } from '../data/projects'
+import { CERTIFICATES, EXPERIENCE } from '../data/profile'
 import { usePageMeta } from '../lib/meta'
 import { projectIcon } from '../lib/icons'
 
@@ -71,7 +71,7 @@ export default function Home() {
         <Reveal>
           <SectionTitle id="flagship-title">Flagship projects</SectionTitle>
           <p className="mt-5 max-w-[60ch] text-lg leading-relaxed text-muted">
-            {CONTEXT}. Here is what each one does and how it is built.
+            The three biggest things I have built: what each one does and how it is put together.
           </p>
         </Reveal>
         <div className="mt-20 space-y-28 md:space-y-36">
@@ -93,12 +93,12 @@ export default function Home() {
           <Reveal delay={0.08} className="lg:col-span-7">
             <div className="rounded-3xl border border-line bg-surface p-6 shadow-card md:p-8">
               <div className="flex items-center justify-between">
-                <p className="text-lg font-semibold">vefogix.com</p>
+                <p className="text-lg font-semibold">moz.com</p>
                 <span className="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-on-accent">Found</span>
               </div>
-              <p className="mt-1 font-mono text-xs text-muted">Example result from a real scan: 6 pages read in about 3 seconds</p>
+              <p className="mt-1 font-mono text-xs text-muted">Example result from a real scan: 8 pages read in about 3 seconds</p>
               <dl className="mt-6 grid gap-5 sm:grid-cols-3">
-                {[['Email', '1 address'], ['Phone and WhatsApp', '1 number, WhatsApp too'], ['Profiles', '7 social profiles + contact page']].map(([k, v]) => (
+                {[['Emails', '2 addresses'], ['Social profiles', '5 found'], ['Contact page', 'Found']].map(([k, v]) => (
                   <div key={k} className="rounded-2xl bg-surface-2 p-4">
                     <dt className="text-xs text-muted">{k}</dt>
                     <dd className="mt-1 font-medium">{v}</dd>
@@ -160,10 +160,9 @@ export default function Home() {
             <div className="h-full rounded-3xl bg-fg p-7 text-bg md:p-10">
               <p className="font-mono text-xs opacity-60">{now.period}</p>
               <h2 id="now-title" className="mt-3 text-3xl font-semibold tracking-tight md:text-4xl">{now.role}</h2>
-              <p className="mt-1 opacity-70">{now.org}, {now.place}. Promoted from Digital Marketing Executive within four months.</p>
+              <p className="mt-1 opacity-70">Promoted from Digital Marketing Executive within four months.</p>
               <p className="mt-6 max-w-[52ch] leading-relaxed opacity-85">
-                {COMPANY.name} also runs{' '}
-                <a href={COMPANY.vefogixUrl} target="_blank" rel="noopener noreferrer" className="underline underline-offset-4">{COMPANY.vefogix}</a>, its US-registered guest-post and link-building marketplace. The tools on this site are built for that team.
+                I build the automation tools an SEO team works with: a 25-tool desktop suite, a 17-tool web platform, six Chrome extensions and an AI assistant.
               </p>
               <Link to="/experience" className="mt-8 inline-flex items-center gap-2 rounded-full bg-accent px-5 py-3 text-sm font-medium text-on-accent">
                 Full experience <ArrowRightIcon size={15} />

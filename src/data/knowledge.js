@@ -1,20 +1,19 @@
 // Plain-text fact sheet built from profile.js and projects.js. The AI chat (api/chat.js) answers only from this.
 import { PROFILE, COMPANY, EXPERIENCE, SKILLS, EDUCATION, CERTIFICATES, CERTIFICATES_TEXT } from './profile.js'
-import { FLAGSHIP, EXTENSIONS, WEB_TOOL_LIST, EARLIER_WORK, CONTEXT } from './projects.js'
+import { FLAGSHIP, EXTENSIONS, WEB_TOOL_LIST, EARLIER_WORK } from './projects.js'
 
 export function buildFacts() {
   const lines = []
   const add = (s = '') => lines.push(s)
 
   add(`Name: ${PROFILE.name}. Current role: ${PROFILE.role} at ${COMPANY.name}, ${COMPANY.city}. Location: ${PROFILE.location}.`)
-  add(`About ${COMPANY.name}: it also runs ${COMPANY.vefogix} (${COMPANY.vefogixUrl}), ${COMPANY.vefogixAbout}.`)
   add(`Contact: email ${PROFILE.email}; phone and WhatsApp ${PROFILE.phone}; LinkedIn ${PROFILE.links.linkedin}; GitHub ${PROFILE.links.github}. Resume PDF: ${PROFILE.site}${PROFILE.resume}. Contact page: ${PROFILE.site}/contact.`)
   add('Looking for: automation, AI and full-stack roles.')
   add()
   add('EXPERIENCE')
   for (const j of EXPERIENCE) add(`- ${j.role}, ${j.org}, ${j.place} (${j.period}): ${j.points.join(' ')}`)
   add()
-  add(`MAIN PROJECTS (${CONTEXT}):`)
+  add('MAIN PROJECTS (internal tools built in his current job):')
   for (const p of FLAGSHIP) {
     add(`PROJECT: ${p.name} (${p.kind}). ${p.summary} Page: ${PROFILE.site}/projects/${p.slug}`)
     for (const s of p.sections || []) add(`- ${s.title}: ${s.items.map((i) => `${i.name} (${i.body})`).join('; ')}`)

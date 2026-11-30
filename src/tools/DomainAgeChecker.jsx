@@ -88,7 +88,7 @@ async function lookup(domain, bootstrap, signal) {
 const LABEL = { checking: 'Checking', registered: 'Registered', 'not-found': 'Not registered', 'no-date': 'No date in record', error: 'Error', stopped: 'Stopped' }
 
 export default function DomainAgeChecker() {
-  const [input, setInput] = useState('google.com\nvefogix.com\nwikipedia.org')
+  const [input, setInput] = useState('google.com\ngithub.com\nwikipedia.org')
   const [rows, setRows] = useState([])
   const [running, setRunning] = useState(false)
   const [fail, setFail] = useState('')

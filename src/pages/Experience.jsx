@@ -4,13 +4,13 @@ import { useRef } from 'react'
 import { ArrowUpRightIcon, TrendUpIcon } from '@phosphor-icons/react'
 import PageHeader from '../components/PageHeader'
 import { Container, Reveal } from '../components/ui'
-import { COMPANY, EXPERIENCE } from '../data/profile'
+import { EXPERIENCE } from '../data/profile'
 import { findProject } from '../data/projects'
 import { usePageMeta } from '../lib/meta'
 import { projectIcon } from '../lib/icons'
 
 export default function Experience() {
-  usePageMeta({ title: 'Experience', description: 'Experience of Anil Kumar: Automation Specialist and Digital Marketing Executive at Apex Web Cube, and MERN trainee and team leader at AU Ignite.', path: '/experience' })
+  usePageMeta({ title: 'Experience', description: 'Experience of Anil Kumar: Automation Specialist, Digital Marketing Executive, and MERN trainee and team leader at AU Ignite.', path: '/experience' })
   const ref = useRef(null)
   const reduce = useReducedMotion()
   const { scrollYProgress } = useScroll({ target: ref, offset: ['start 75%', 'end 60%'] })
@@ -27,11 +27,15 @@ export default function Experience() {
             <p className="mt-1 text-sm opacity-75">Digital Marketing Executive to Automation Specialist</p>
           </div>
           <div className="rounded-3xl border border-line bg-surface p-7 md:col-span-2">
-            <p className="font-mono text-xs text-muted">About the company</p>
-            <p className="mt-4 text-lg leading-relaxed text-fg/85">
-              {COMPANY.name}, {COMPANY.city}, runs{' '}
-              <a href={COMPANY.vefogixUrl} target="_blank" rel="noopener noreferrer" className="text-fg underline decoration-line-strong underline-offset-4 hover:decoration-accent-ink">{COMPANY.vefogix}</a>, its US-registered guest-post and link-building marketplace. My tools are built for its SEO and link-building team.
-            </p>
+            <p className="font-mono text-xs text-muted">Built as Automation Specialist</p>
+            <dl className="mt-5 grid grid-cols-3 gap-4">
+              {[['25', 'desktop tools'], ['17', 'web tools'], ['6', 'Chrome extensions']].map(([v, l]) => (
+                <div key={l}>
+                  <dd className="font-mono text-4xl font-medium tracking-tight">{v}</dd>
+                  <dt className="mt-1 text-sm text-muted">{l}</dt>
+                </div>
+              ))}
+            </dl>
           </div>
         </Reveal>
 

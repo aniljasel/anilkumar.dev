@@ -1,0 +1,1191 @@
+/* ==========================================================================
+   CONTACT DETAILS FINDER PRO - EXTRACTION ENGINE (v3.2)
+   Fetch crawler + extractors + background-tab renderer. No UI code lives here,
+   so the same file runs in the extension page and in the Node benchmark (bench/).
+   Needs globals: fetch, DOMParser, libphonenumber (vendor/), CDF_TLDS (tlds.js)
+   ========================================================================== */
+
+const CDF = (() => {
+  const L = globalThis.libphonenumber || null;
+  const TLDS = globalThis.CDF_TLDS || new Set();
+
+  // ---- Mode budgets: pages = successful pages, attempts = every request incl. 404s ----
+  const MODES = {
+    fast:  { maxPages: 8,  maxAttempts: 12, perDomain: 3, homeTimeout: 10000, pageTimeout: 6000, budgetMs: 25000, sitemaps: 'fallback', exhaustive: false, render: false,    renderPages: 0, guesses: 5 },
+    smart: { maxPages: 8,  maxAttempts: 12, perDomain: 3, homeTimeout: 12000, pageTimeout: 7000, budgetMs: 30000, sitemaps: 'fallback', exhaustive: false, render: 'auto',   renderPages: 2, guesses: 5 },
+    deep:  { maxPages: 15, maxAttempts: 25, perDomain: 4, homeTimeout: 15000, pageTimeout: 9000, budgetMs: 60000, sitemaps: 'always',   exhaustive: true,  render: 'always', renderPages: 6, guesses: 8 }
+  };
+  const WORKERS = { fast: 20, smart: 12, deep: 8 }; // parallel domains per mode
+  const MAX_BYTES = 2 * 1024 * 1024, RAW_MAX = 1500000;
+
+  // ---- Small helpers ----
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const safeDec = s => { try { return decodeURIComponent(s); } catch (e) { return s; } };
+  const cf = h => { const k = parseInt(h.substr(0, 2), 16); let s = ''; for (let i = 2; i < h.length; i += 2) s += String.fromCharCode(parseInt(h.substr(i, 2), 16) ^ k); return s; };
+  const ukey = u => String(u).replace(/^https?:\/\/(www\.)?/i, '').replace(/[#?].*$/, '').replace(/\/+$/, '').toLowerCase();
+  const SLD = /^(co|com|net|org|gov|edu|ac|or|ne|go|gob|nic|ltd|plc|sch|mil|info|biz|firm|gen|ind|res|web)$/;
+  const regDomain = h => {
+    const p = String(h).replace(/^www\./, '').split('.');
+    return p.length > 2 && p[p.length - 1].length === 2 && SLD.test(p[p.length - 2]) ? p.slice(-3).join('.') : p.slice(-2).join('.');
+  };
+  const bump = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+  const top = m => [...m].sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 2);
+
+  function timeoutSignal(ms) {
+    if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+    const c = new AbortController(); setTimeout(() => c.abort(new DOMException('timeout', 'TimeoutError')), ms); return c.signal;
+  }
+  function anyOf(signals) {
+    signals = signals.filter(Boolean);
+    if (AbortSignal.any) return AbortSignal.any(signals);
+    const c = new AbortController();
+    for (const s of signals) { if (s.aborted) { c.abort(s.reason); break; } s.addEventListener('abort', () => c.abort(s.reason), { once: true }); }
+    return c.signal;
+  }
+
+  // ==========================================================================
+  // 1) NETWORK
+  // ==========================================================================
+  const ACCEPT_HTML = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+
+  function decodeBuf(buf, ct) {
+    let cs = (/charset=([\w-]+)/i.exec(ct) || [])[1];
+    if (!cs) {
+      const head = new TextDecoder('latin1').decode(buf.slice(0, 2048));
+      cs = (/<meta[^>]+charset=["']?([\w-]+)/i.exec(head) || [])[1];
+    }
+    try { return new TextDecoder(cs || 'utf-8').decode(buf); } catch (e) { return new TextDecoder().decode(buf); }
+  }
+
+  // Streams the body and stops at maxBytes, so a 20MB page costs 2MB.
+  async function readBody(r, maxBytes) {
+    if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer()).slice(0, maxBytes);
+    const reader = r.body.getReader(), chunks = [];
+    let n = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value); n += value.length;
+        if (n >= maxBytes) { reader.cancel().catch(() => {}); break; }
+      }
+    } catch (e) { if (!n) throw e; }
+    const out = new Uint8Array(n);
+    let o = 0;
+    for (const c of chunks) { out.set(c.subarray(0, Math.min(c.length, n - o)), o); o += c.length; if (o >= n) break; }
+    return out;
+  }
+
+  // Bot walls: trust Cloudflare's header and challenge-page signatures, NOT the word "captcha"
+  // (reCAPTCHA sits on half the contact forms on the web).
+  const CH_TITLE = /<title[^>]*>\s*(just a moment|attention required|access denied|security check|verify you are human|ddos-guard|one more step|checking your browser|please wait\.{0,3}\s*<|robot or human|are you a robot|human verification|pardon our interruption|request rejected)/i;
+  const CH_BODY = /cf-browser-verification|_cf_chl_opt|__cf_chl_|cf-challenge|_Incapsula_Resource|Incapsula incident ID|px-captcha|captcha-delivery\.com|geo\.captcha-delivery|ddos-guard\.net|sgcaptcha|Sucuri WebSite Firewall|perimeterx|Reference&#32;&#35;|errors\.edgesuite\.net/i;
+  const CH_200 = /_cf_chl_opt|cf-browser-verification|px-captcha|captcha-delivery\.com|_Incapsula_Resource|\/\.well-known\/sgcaptcha/i;
+  function isBlocked(status, headers, html) {
+    if (headers && /challenge/i.test(headers.get('cf-mitigated') || '')) return true;
+    const head = html.slice(0, 8000);
+    if (status === 403 || status === 429 || status === 503) return CH_TITLE.test(head) || CH_BODY.test(html.slice(0, 30000));
+    if (html.length < 60000 && CH_TITLE.test(head)) return true;
+    return html.length < 30000 && CH_200.test(html);
+  }
+
+  // Page requests. The extension fetches directly (host permissions); a website can't (CORS),
+  // so it plugs in its own relay with CDF.setFetch(). DNS-over-HTTPS (MX check) always uses fetch.
+  const directFetch = (url, init) => fetch(url, init);
+  let net = directFetch;
+  const setFetch = fn => { net = typeof fn === 'function' ? fn : directFetch; };
+
+  // Returns { ok, html, url, status } or { ok:false, err:'timeout'|'network'|'http'|'type'|'stopped', blocked? }
+  async function fetchPage(url, timeout, signal, opts = {}) {
+    const stop = signal, sig = anyOf([timeoutSignal(timeout), stop]);
+    const kind = () => (stop && stop.aborted ? 'stopped' : sig.aborted ? 'timeout' : 'network');
+    let r;
+    try {
+      r = await net(url, { signal: sig, credentials: 'omit', redirect: 'follow', headers: { Accept: opts.accept || ACCEPT_HTML } });
+    } catch (e) { return { ok: false, err: kind() }; }
+    const status = r.status, ct = (r.headers.get('content-type') || '').toLowerCase();
+    const drop = () => { try { r.body && r.body.cancel && r.body.cancel().catch(() => {}); } catch (e) {} };
+    if (status === 404 || status === 410) { drop(); return { ok: false, err: 'http', status }; }
+    if (ct && !opts.anyType && !/html|xml|text\/plain/.test(ct)) { drop(); return { ok: false, err: 'type', status }; }
+    let html;
+    try { html = decodeBuf(await readBody(r, opts.maxBytes || MAX_BYTES), ct); } catch (e) { return { ok: false, err: kind(), status }; }
+    const finalUrl = r.url || url;
+    if (!opts.anyType && isBlocked(status, r.headers, html)) return { ok: false, blocked: true, status, url: finalUrl, html };
+    if (status >= 400 && html.length < 5000) return { ok: false, err: 'http', status };
+    return { ok: true, status, url: finalUrl, html };
+  }
+
+  // ==========================================================================
+  // 2) SCORING: which links look like contact pages
+  // ==========================================================================
+  const KW_STRONG = {
+    contact: 10, kontakt: 10, kontak: 10, contacto: 10, contactenos: 10, contacteznous: 10, contactez: 10, contatti: 10,
+    contatto: 10, contato: 10, contacta: 10, iletisim: 10, kapcsolat: 10, yhteystiedot: 10, kontakty: 10, kontaktai: 10,
+    lienhe: 10, hubungi: 9, yhteys: 9, enquir: 7, inquir: 7, atencion: 7, kundenservice: 7, kundendienst: 7, klantenservice: 7,
+    impressum: 6, imprint: 6, about: 5, guest: 5, advertis: 5, ayuda: 5, hilfe: 5, aiuto: 5, ajuda: 5, assistenza: 5,
+    contribut: 4, sponsor: 4, collab: 4
+  };
+  // Weak words only count as a whole word or a common compound ("getintouch", "reachus", "privacypolicy")
+  const KW_WEAK = {
+    touch: 6, reach: 6, write: 4, address: 4, office: 3, connect: 3, team: 3, support: 3, customer: 3, feedback: 3,
+    partner: 3, press: 3, privacy: 3, terms: 3, legal: 3, location: 3, submit: 3, help: 2, faq: 2
+  };
+  const WEAK_PRE = /^(|get|getin|in|keepin|stayin|our|meetthe|the|customer)$/;
+  const WEAK_POST = /^(|s|us|out|forus|tous|page|center|centre|policy|service|services|care|room|kit|notice|desk)$/;
+  const NOTC = /^(content|context|contest|contract|control|contain|continu|contend|contour|contactless|contactlens)/;
+  const KW_PHRASE = [
+    ['lien-he', 10], ['lien he', 10], ['お問い合わせ', 10], ['問い合わせ', 10], ['お問合せ', 10], ['問合せ', 10], ['联系', 10], ['聯絡', 10], ['聯繫', 10],
+    ['연락', 10], ['문의', 9], ['контакт', 10], ['связ', 8], ['اتصل', 10], ['تواصل', 10], ['اتصال', 9], ['संपर्क', 10], ['सम्पर्क', 10],
+    ['επικοινων', 10], ['קשר', 9], ['ติดต่อ', 10], ['get in touch', 6], ['write for us', 5], ['about us', 5],
+    ['service-client', 7], ['service client', 7], ['servicio-al-cliente', 7], ['servicio al cliente', 7],
+    ['customer-service', 5], ['customer service', 5], ['customer-care', 5], ['customer care', 5]
+  ];
+  // Edit distance where swapping two neighbours counts as one typo ("conatct" = 1, "connect" = 2)
+  const osa = (a, b) => {
+    const m = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) m[0][j] = j;
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) {
+        m[i][j] = Math.min(m[i - 1][j] + 1, m[i][j - 1] + 1, m[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) m[i][j] = Math.min(m[i][j], m[i - 2][j - 2] + 1);
+      }
+    }
+    return m[a.length][b.length];
+  };
+
+  function score(str) {
+    if (!str) return 0;
+    // "contact-lenses" is a product (opticians), not a contact page
+    const s0 = safeDec(String(str)).toLowerCase().replace(/contact[\s_\-]*lens/g, 'lens'), s = s0.normalize('NFD').replace(/[̀-ͯ]/g, '');
+    let best = 0;
+    for (const [p, v] of KW_PHRASE) if (v > best && (s0.includes(p) || s.includes(p))) best = v;
+    const words = s.split(/[^a-z]+/);
+    for (const w of words) {
+      if (w.length < 3 || w.length > 30 || NOTC.test(w)) continue;
+      for (const k in KW_STRONG) {
+        if (KW_STRONG[k] <= best) continue;
+        if (w.includes(k)) best = KW_STRONG[k];
+        // one-typo tolerance ("conatct-us", "contct", "abuot") without matching "connect", "compact" or a 3-letter word
+        else if (((k === 'contact' && w.startsWith('con') && w.length >= 6) || (k === 'about' && w.startsWith('ab') && w.length >= 4)) &&
+          Math.abs(w.length - k.length) <= 1 && osa(w, k) <= 1) best = KW_STRONG[k];
+      }
+      for (const k in KW_WEAK) {
+        if (KW_WEAK[k] <= best) continue;
+        const i = w.indexOf(k);
+        if (i >= 0 && WEAK_PRE.test(w.slice(0, i)) && WEAK_POST.test(w.slice(i + k.length))) best = KW_WEAK[k];
+      }
+    }
+    // A long slug / sentence ("everything-you-need-to-know-about-sugar") is an article, not the About page.
+    // Contact-strength words (>= 9) still count.
+    if (best < 9 && words.filter(w => w.length > 1).length > 5) best = Math.min(best, 3);
+    return best;
+  }
+
+  // ==========================================================================
+  // 3) COUNTRY HINTS + PHONES (libphonenumber does the real validation)
+  // ==========================================================================
+  const GENERIC_CC = new Set(['io', 'co', 'ai', 'me', 'tv', 'ly', 'fm', 'gg', 'to', 'ws', 'cc', 'so', 'sh', 'la', 'gl', 'vc', 'is', 'am', 'im', 'ac', 'tk', 'nu', 'st']);
+  const COUNTRY_NAMES = {
+    india: 'IN', bharat: 'IN', 'united states': 'US', 'united states of america': 'US', usa: 'US', 'united kingdom': 'GB', uk: 'GB',
+    'great britain': 'GB', england: 'GB', scotland: 'GB', australia: 'AU', canada: 'CA', germany: 'DE', deutschland: 'DE', france: 'FR',
+    spain: 'ES', espana: 'ES', 'españa': 'ES', italy: 'IT', italia: 'IT', netherlands: 'NL', nederland: 'NL', singapore: 'SG',
+    'united arab emirates': 'AE', uae: 'AE', 'new zealand': 'NZ', ireland: 'IE', 'south africa': 'ZA', pakistan: 'PK', bangladesh: 'BD',
+    nepal: 'NP', 'sri lanka': 'LK', vietnam: 'VN', 'viet nam': 'VN', japan: 'JP', brazil: 'BR', brasil: 'BR', mexico: 'MX', 'méxico': 'MX'
+  };
+  const LANG_ONLY = { ja: 'JP', vi: 'VN', ko: 'KR', th: 'TH', tr: 'TR', pl: 'PL', cs: 'CZ', hu: 'HU', el: 'GR', he: 'IL', id: 'ID', nl: 'NL', it: 'IT', fi: 'FI', sv: 'SE', da: 'DK', nb: 'NO', no: 'NO', de: 'DE', fr: 'FR' };
+  const FALLBACK = ['US', 'GB', 'IN', 'AU', 'CA'];
+  const okCountry = c => !!(c && L && L.isSupportedCountry(c));
+
+  function tldCountry(host) {
+    const t = host.split('.').pop();
+    if (t.length !== 2 || GENERIC_CC.has(t)) return null;
+    const c = t === 'uk' ? 'GB' : t.toUpperCase();
+    return okCountry(c) ? c : null;
+  }
+  function countryCode(v) {
+    if (!v || typeof v !== 'string') return null;
+    const s = v.trim();
+    if (/^[A-Za-z]{2}$/.test(s)) { const c = s.toUpperCase() === 'UK' ? 'GB' : s.toUpperCase(); return okCountry(c) ? c : null; }
+    return COUNTRY_NAMES[s.toLowerCase()] || null;
+  }
+  function langHint(S, lang) {
+    const m = /^([a-z]{2})(?:[-_]([a-z]{2}))?/i.exec(lang || '');
+    if (!m) return;
+    const region = m[2] && m[2].toUpperCase();
+    // WordPress ships lang="en-US" by default, so a US region tells us nothing
+    if (region && region !== 'US' && okCountry(region)) bump(S.hint.lang, region);
+    else if (!region && LANG_ONLY[m[1].toLowerCase()]) bump(S.hint.langOnly, LANG_ONLY[m[1].toLowerCase()]);
+  }
+  function countries(S) {
+    const out = [];
+    const add = c => { if (okCountry(c) && !out.includes(c)) out.push(c); };
+    add(S.hint.tld); top(S.hint.ld).forEach(add); top(S.hint.cc).forEach(add); top(S.hint.lang).forEach(add); top(S.hint.langOnly).forEach(add);
+    return out;
+  }
+
+  // sure=true when the country came from '+CC' or a site hint; then we can safely show +CC format
+  function parsePhone(raw, hints, allowFallback) {
+    if (!L) return null;
+    const s = raw.trim();
+    // "1800-102-6886 1": a lone trailing digit usually belongs to the next bit of text, so try without it first.
+    // A 2-digit tail is normal grouping in FR/SE ("01 42 68 53 00"), so that is only a fallback.
+    const tail = /^(.*\d.*?)\s+(\d{1,2})$/.exec(s), variants = [s];
+    if (tail && tail[1].replace(/\D/g, '').length >= 7) tail[2].length === 1 ? variants.unshift(tail[1]) : variants.push(tail[1]);
+    const valid = (v, c) => { const p = L.parsePhoneNumberFromString(v, c); return p && p.isValid() ? p : null; };
+    try {
+      if (/^(\+|00)/.test(s)) {
+        for (let v of variants) {
+          v = v.replace(/^00/, '+');
+          // "+91 011 4700 6735", "+44 (0)20 7946 0018": drop the national trunk 0 after the country code
+          const p = valid(v) || valid(v.replace(/^(\+\d{1,3})[\s.\-]*\(?0\)?[\s.\-]*/, '$1 '));
+          if (p) return { p, sure: true };
+        }
+        return null;
+      }
+      for (const c of hints) for (const v of variants) { const p = valid(v, c); if (p) return { p, sure: true }; }
+      if (allowFallback) for (const c of FALLBACK) {
+        if (hints.includes(c)) continue;
+        for (const v of variants) { const p = valid(v, c); if (p) return { p, sure: false }; }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  // conf: 3 = structured (tel:, JSON-LD, microdata, data-attrs), 2 = labelled / near a phone icon, 1 = bare number in text
+  function addPhone(S, raw, conf) {
+    raw = safeDec(String(raw)).replace(/^(tel|callto):/i, '').split(/[;,?]/)[0]
+      .replace(/[ \s]+/g, ' ').replace(/^[^+\d(]+/, '').replace(/[^\d)]+$/, '').trim();
+    const dg = raw.replace(/\D/g, '');
+    if (dg.length < 6 || dg.length > 15 || /^(\d)\1+$/.test(dg) || /^0{4}/.test(dg) || /^(0123456789|1234567890)/.test(dg)) return;
+    if (conf < 3 && dg.length < 7) return;
+    const r = parsePhone(raw, countries(S), conf >= 2);
+    let key, show;
+    // Country known -> "+91 98765 43210"; only guessed -> local format, so we never show a made-up country code
+    if (r) { key = r.p.number; show = r.sure ? r.p.formatInternational() : r.p.formatNational(); }
+    else if (conf === 3 && dg.length >= 7) { key = 'raw:' + dg.replace(/^0+/, ''); show = raw; conf = 1; }
+    else return;
+    const cur = S.phones.get(key);
+    if (!cur) S.phones.set(key, { show, conf, n: S.phones.size });
+    else {
+      if (conf > cur.conf) cur.conf = conf;
+      if (r && r.sure && !/^\+/.test(cur.show)) cur.show = show;
+    }
+  }
+
+  function addWa(S, raw) {
+    let dg = String(raw).replace(/\D/g, '').replace(/^00/, '');
+    if (dg.length < 8 || dg.length > 15) return;
+    let show = '+' + dg, key = show;
+    if (L) {
+      try {
+        let p = L.parsePhoneNumberFromString('+' + dg);
+        if (!(p && p.isValid())) for (const c of countries(S)) { const q = L.parsePhoneNumberFromString(dg, c); if (q && q.isValid()) { p = q; break; } }
+        if (p && p.isValid()) { show = p.formatInternational(); key = p.number; }
+      } catch (e) {}
+    }
+    if (!S.wa.has(key)) S.wa.set(key, show);
+  }
+  function addWaGroup(S, href) {
+    const m = /chat\.whatsapp\.com\/(?:invite\/)?([A-Za-z0-9]{10,})/.exec(href);
+    if (m) S.wa.set('g:' + m[1], 'https://chat.whatsapp.com/' + m[1]);
+  }
+
+  const DATE_LIKE = /^(?:[0-3]?\d[.\/-][01]?\d[.\/-](?:19|20)\d{2}|(?:19|20)\d{2}[.\/-][01]?\d[.\/-][0-3]?\d)/;
+  const YEAR_RANGE = /^(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}(?!\d)/;
+  const COORDS = /^-?\d{1,3}\.\d{3,}[\s,]+-?\d{1,3}\.\d{3,}$|^\d{1,3}\.\d{4,}$/;
+  const ID_BEFORE = /(fax|gst(?:in)?|pan|cin|vat|tax|reg(?:istration)?|licen[cs]e|isbn|order|invoice|sku|ref|account|a\/c|ifsc|swift|iban|pin|zip|postal|post code|postcode|code|id)\s*(?:no\.?|number|#)?\s*[:.#-]?\s*$/i;
+  const PH_CAND = /(?:\+|00)?\(?\d[\d (). \-–]{5,20}\d/g;
+  const PH_LABEL = /(?<![\p{L}\d])(?:phone|ph|tel|telephone|call(?:\s+us)?(?:\s+(?:at|on|now))?|mobile|mob|cell|helpline|hotline|toll[\s-]*free|landline|contact(?:\s+(?:no|number|us))?|whats\s?app|telefon|telefono|teléfono|téléphone|tél|móvil|handy|dial|फोन|मोबाइल|संपर्क)\.?(?:\s*(?:no|number|nr|num)\.?)?\s*[:#\-–.]?\s*((?:\+|00)?\(?\d[\d (). \-–]{5,20}\d)/giu;
+
+  function phonesInText(S, text, baseConf) {
+    for (const m of text.matchAll(PH_LABEL)) addPhone(S, m[1], Math.max(2, baseConf));
+    for (const m of text.matchAll(PH_CAND)) {
+      const s = m[0].trim(), i = m.index, pc = text[i - 1] || ' ', nc = text[i + m[0].length] || ' ';
+      if (/[\p{L}\d.,\/#@$€£₹¥=_%:-]/u.test(pc) || /[\p{L}\d%°€$₹]/u.test(nc)) continue;
+      if (DATE_LIKE.test(s) || YEAR_RANGE.test(s) || COORDS.test(s) || ID_BEFORE.test(text.slice(Math.max(0, i - 24), i))) continue;
+      const dg = s.replace(/\D/g, '');
+      if (dg.length < 8) continue;
+      const intl = /^(\+|00)/.test(s), formatted = /\d[\s.\-() –]+\d/.test(s);
+      // A plain digit run ("1697040000") is only trusted with a country hint; "800-352-5267" style is phone-shaped
+      if (!intl && !formatted && !countries(S).length) continue;
+      addPhone(S, s, intl || formatted || S.onContact ? Math.max(2, baseConf) : baseConf);
+    }
+  }
+
+  // ==========================================================================
+  // 4) EMAILS
+  // ==========================================================================
+  const FREEMAIL = /^(gmail|googlemail|yahoo|ymail|rocketmail|outlook|hotmail|live|msn|icloud|me|mac|aol|proton|protonmail|pm|zoho|zohomail|gmx|yandex|rediffmail|rediff|qq|163|126|naver|daum|hanmail|libero|orange|free|t-online|seznam|wp|o2|interia|bigpond|optusnet|btinternet|sky|comcast|verizon|att|sbcglobal|cox|shaw|rogers|sympatico|web|mail)\./;
+  const JUNK_EXT = /\.(png|jpe?g|gif|webp|avif|svg|css|js|mjs|json|woff2?|ttf|eot|ico|mp4|webm|pdf|php|html?)$/i;
+  const JUNK_LOCAL = /^(example|test|user|username|name|email|your|yourname|youremail|you|john\.?doe|jane\.?doe|someone|xxx+|noreply|no-reply|donotreply|do-not-reply|mailer-daemon|nobody)$/;
+  const JUNK_DOMAIN = /^(example|domain|email|yourdomain|yoursite|yourcompany|website|company|mysite|site|sample|test)\.(com|org|net|co|in|io)$|(^|\.)(sentry[\w.-]*|wixpress\.com|sentry\.io)$/;
+  const ROLE = /^(info|contact|hello|hi|enquir|inquir|sales|support|office|admin|editor|team|care|help|mail|business|partnership|press|media|marketing|booking)/;
+  const LCH = c => /[A-Za-z0-9._%+\-]/.test(c), DCH = c => /[A-Za-z0-9.\-]/.test(c);
+
+  // Finds emails by scanning around '@' (linear; a plain regex goes quadratic on long tokens)
+  function emailsIn(str, fn) {
+    let i = -1;
+    while ((i = str.indexOf('@', i + 1)) !== -1) {
+      let a = i, b = i + 1;
+      while (a > 0 && i - a < 64 && LCH(str[a - 1])) a--;
+      while (b < str.length && b - i < 255 && DCH(str[b])) b++;
+      if (a < i && b > i + 3) fn(str.slice(a, b));
+    }
+  }
+
+  function cleanEmail(raw) {
+    let e = safeDec(String(raw)).trim().replace(/^mailto:/i, '').replace(/^(u003e|u003c|&gt;|&lt;|>|<|\\|\/)+/i, '').replace(/[.,;:>)\]'"!?-]+$/, '');
+    const at = e.indexOf('@');
+    if (at < 1 || at !== e.lastIndexOf('@')) return null;
+    let local = e.slice(0, at), dom = e.slice(at + 1);
+    // label glued in front: "Emailinfo@", "MailSales@"
+    local = local.replace(/^(?:[Ee]-?[Mm]ail|[Mm]ail)(?=(?:info|contact|hello|sales|support|admin|office|enquir|inquir|team|care|help|booking|reservations?|marketing|hr|jobs|careers|press|media|editor|accounts?)$|[A-Z])/, '');
+    const labels = dom.split('.');
+    if (labels.length < 2) return null;
+    let tld = labels.pop();
+    const cut = /^([a-z]{2,})[A-Z]/.exec(tld); // "acme.comCall" -> "com"
+    if (cut) tld = cut[1];
+    tld = tld.toLowerCase();
+    if (TLDS.size && !TLDS.has(tld)) {
+      let k = tld.length - 1;
+      while (k >= 2 && !TLDS.has(tld.slice(0, k))) k--;
+      if (k < 2) return null;
+      tld = tld.slice(0, k);
+    }
+    labels.push(tld);
+    dom = labels.join('.').toLowerCase(); local = local.toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._%+\-]{0,63}$/.test(local) || /\.\./.test(local) || /\.$/.test(local) || /^[a-f0-9]{16,}$/.test(local)) return null;
+    if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(dom)) return null;
+    const em = local + '@' + dom;
+    if (JUNK_EXT.test(em) || JUNK_LOCAL.test(local) || JUNK_DOMAIN.test(dom)) return null;
+    return em;
+  }
+
+  // src: 3 = structured (mailto, JSON-LD, microdata, meta, Cloudflare, data-attrs, inline config), 2 = visible text, 1 = assembled in JS
+  function addEmail(S, raw, src) {
+    const e = cleanEmail(raw);
+    if (!e) return null;
+    const d = e.slice(e.indexOf('@') + 1);
+    const own = !!S.site && (d === S.site || d.endsWith('.' + S.site) || regDomain(d) === S.reg);
+    const conf = own || src === 3 ? 3 : src === 2 && (FREEMAIL.test(d) || S.onContact) ? 2 : 1;
+    const cur = S.emails.get(e);
+    if (!cur) S.emails.set(e, { conf, own, n: S.emails.size });
+    else if (conf > cur.conf) cur.conf = conf;
+    return e;
+  }
+
+  // ==========================================================================
+  // 5) SOCIAL PROFILES: normalise to the profile root, then pick the best per platform
+  // ==========================================================================
+  const SOCIAL_HOSTS = [
+    ['facebook', /^(?:facebook\.com|fb\.com|fb\.me)$/], ['instagram', /^(?:instagram\.com|instagr\.am)$/], ['linkedin', /^linkedin\.com$/],
+    ['twitter', /^(?:twitter\.com|x\.com)$/], ['youtube', /^youtube\.com$/], ['tiktok', /^tiktok\.com$/],
+    ['telegram', /^(?:t\.me|telegram\.me|telegram\.dog)$/], ['pinterest', /^pinterest\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$/], ['threads', /^threads\.(?:net|com)$/]
+  ];
+  const RESERVED = {
+    facebook: /^(sharer|sharer\.php|share|share\.php|dialog|plugins|tr|policies|policy\.php|help|login|login\.php|groups|events|watch|photo|photo\.php|photos|story\.php|permalink\.php|hashtag|home\.php|ads|business|legal|privacy|gaming|marketplace|settings|notes|media|l\.php|v\d+(\.\d+)?|reel|reels|stories|search|terms|cookies|careers|recover|r\.php|messages|friends|composer|bookmarks|fundraisers|live|places|offers|jobs|ajax|dyi|privacy_policy|about)$/i,
+    instagram: /^(p|reel|reels|explore|accounts|stories|tv|direct|about|developer|legal|web|embed|static|graphql|api|oauth|challenge|privacy|terms|session|emails|ar)$/i,
+    twitter: /^(intent|share|home|i|search|hashtag|explore|settings|login|signup|tos|privacy|notifications|messages|widgets|compose|account|oauth|download|about|jobs|rules|en|lists|who_to_follow)$/i,
+    pinterest: /^(pin|pins|ideas|search|_|today|business|explore|categories|topics|settings|login|source|static|resource|discover|about|terms|privacy|oauth|board)$/i,
+    telegram: /^(share|s|iv|addstickers|addemoji|proxy|socks|joinchat|setlanguage|login|c)$/i
+  };
+  // Theme/vendor/platform accounts that show up in footers but are not the site's own profile
+  const VENDOR = /^(envato|envatomarket|themeforest|codecanyon|pencidesign|elementor|wpbakery|woocommerce|wordpress|wordpressdotcom|shopify|shopifyplus|wix|wixcom|squarespace|godaddy|hostinger|bluehost|siteground|jquery|cloudflare|facebook|meta|instagram|twitter|x|youtube|tiktok|linkedin|pinterest|telegram|threads|google|googlemaps|apple|microsoft|automattic|jetpack|wpengine|kinsta|astra|wpastra|generatepress|oceanwp|flatsome|divi|elegantthemes|themeisle|thimpress|qodeinteractive|mikadothemes|edgethemes|themefusion|avada|bdthemes|themerex|ancorathemes|axiomthemes|themegoods|thememove|themezaa|templatemonster)$/;
+  const SOC_HINT = /facebook|fb\.(?:com|me)|instagr|linkedin|twitter|x\.com|youtube|tiktok|t\.me|telegram|pinterest|threads\./i;
+  const CHROME_SEL = 'header,footer,nav,[class*=footer],[id*=footer],[class*=header],[id*=header],[class*=social],[id*=social],[class*=follow],[class*=topbar],[class*=top-bar]';
+
+  const mkSoc = (k, url, handle) => ({ k, url, handle: String(handle).toLowerCase(), key: String(handle).toLowerCase() });
+  function socialProfile(href) {
+    let u;
+    try { u = new URL(String(href).trim().replace(/^\/\//, 'https://')); } catch (e) { return null; }
+    if (!/^https?:$/.test(u.protocol)) return null;
+    let h = u.hostname.toLowerCase();
+    if (/^(l|lm)\./.test(h)) return null; // facebook outbound-redirect hosts
+    h = h.replace(/^(?:www|m|mobile|web|mbasic|touch|business)\./, '').replace(/^[a-z]{2}(?:-[a-z]{2})?\.(?=(?:linkedin|facebook|pinterest)\.)/, '');
+    const plat = SOCIAL_HOSTS.find(([, re]) => re.test(h));
+    if (!plat) return null;
+    const k = plat[0], seg = u.pathname.split('/').filter(Boolean).map(safeDec), s0 = seg[0] || '', s0l = s0.toLowerCase();
+    switch (k) {
+      case 'facebook': {
+        if (s0l === 'profile.php') { const id = u.searchParams.get('id') || ''; return /^\d{5,}$/.test(id) ? mkSoc(k, 'https://www.facebook.com/profile.php?id=' + id, id) : null; }
+        if ((s0l === 'pages' || s0l === 'people') && seg[1] && !/^(category|create)$/i.test(seg[1])) {
+          const id = seg[2] && /^\d+$/.test(seg[2]) ? '/' + seg[2] : '';
+          return mkSoc(k, 'https://www.facebook.com/' + s0l + '/' + seg[1] + id, seg[1]);
+        }
+        const handle = s0l === 'pg' ? seg[1] : s0;
+        if (!handle || RESERVED.facebook.test(handle) || !/^[\w.\-]{2,80}$/.test(handle) || /\.php$/i.test(handle)) return null;
+        return mkSoc(k, 'https://www.facebook.com/' + handle, handle);
+      }
+      case 'instagram': return /^[\w.]{2,30}$/.test(s0) && !RESERVED.instagram.test(s0) ? mkSoc(k, 'https://www.instagram.com/' + s0, s0) : null;
+      case 'twitter': return /^\w{1,15}$/.test(s0) && !RESERVED.twitter.test(s0) ? mkSoc(k, 'https://' + h + '/' + s0, s0) : null;
+      case 'linkedin': return /^(company|in|school|showcase)$/i.test(s0) && seg[1] && seg[1].length >= 2 ? mkSoc(k, 'https://www.linkedin.com/' + s0l + '/' + seg[1], seg[1]) : null;
+      case 'youtube':
+        if (s0.startsWith('@')) return /^@[\w.\-]{2,100}$/.test(s0) ? mkSoc(k, 'https://www.youtube.com/' + s0, s0.slice(1)) : null;
+        return /^(c|channel|user)$/i.test(s0) && seg[1] ? mkSoc(k, 'https://www.youtube.com/' + s0l + '/' + seg[1], seg[1]) : null;
+      case 'tiktok': return /^@[\w.]{2,24}$/.test(s0) ? mkSoc(k, 'https://www.tiktok.com/' + s0, s0.slice(1)) : null;
+      case 'telegram': return /^[A-Za-z]\w{3,31}$/.test(s0) && !RESERVED.telegram.test(s0) ? mkSoc(k, 'https://t.me/' + s0, s0) : null;
+      case 'pinterest': return /^[\w.\-]{3,30}$/.test(s0) && !RESERVED.pinterest.test(s0) ? mkSoc(k, 'https://www.pinterest.com/' + s0, s0) : null;
+      case 'threads': return /^@[\w.]{2,30}$/.test(s0) ? mkSoc(k, 'https://www.threads.net/' + s0, s0.slice(1)) : null;
+    }
+    return null;
+  }
+  const brandMatch = (S, handle) => {
+    const b = S.brand || '', h = String(handle).replace(/[^a-z0-9]/g, '');
+    return b.length >= 3 && (h.includes(b) || (h.length >= 4 && b.includes(h)));
+  };
+  // w: 10 JSON-LD sameAs, 8 rel=me, 7 meta tags, 6 link in header/footer/social block, 4 other link, 1 raw text
+  function addSoc(S, href, w) {
+    const p = socialProfile(href);
+    if (!p) return;
+    const brand = brandMatch(S, p.handle);
+    if (!brand && VENDOR.test(p.handle.replace(/[^a-z0-9]/g, ''))) return;
+    const m = S.soc[p.k] || (S.soc[p.k] = new Map()), c = m.get(p.key);
+    if (c) { c.n++; if (w > c.w) c.w = w; }
+    else m.set(p.key, { url: p.url, w, n: 1, brand, order: m.size });
+  }
+  function bestSoc(m) {
+    let best = null, bs = -1;
+    for (const c of m.values()) {
+      const s = c.w + Math.min(c.n, 4) * 0.5 + (c.brand ? 4 : 0);
+      if (s > bs || (s === bs && c.order < best.order)) { best = c; bs = s; }
+    }
+    return best ? best.url : '';
+  }
+
+  // ==========================================================================
+  // 6) PAGE EXTRACTION
+  // ==========================================================================
+  const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'canvas', 'head', 'select']);
+  const BLOCK_TAGS = new Set(['p', 'div', 'li', 'ul', 'ol', 'td', 'th', 'tr', 'table', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'address', 'footer', 'header',
+    'section', 'article', 'aside', 'nav', 'main', 'form', 'fieldset', 'dd', 'dt', 'dl', 'blockquote', 'pre', 'figure', 'figcaption', 'hr', 'body']);
+
+  // "tight" = plain textContent (keeps obfuscations like info<span>@</span>acme.com together);
+  // "spaced" = a space around every element (stops "info@acme.com"+"Call" -> "info@acme.comCall")
+  function texts(root) {
+    const tight = [], spaced = [];
+    const walk = (n, depth) => {
+      if (depth > 400) return;
+      for (let c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) { tight.push(c.data); spaced.push(c.data); }
+        else if (c.nodeType === 1) {
+          const tag = (c.localName || c.tagName || '').toLowerCase();
+          if (SKIP_TAGS.has(tag)) continue;
+          const block = BLOCK_TAGS.has(tag);
+          spaced.push(block ? '\n' : ' '); if (block) tight.push('\n');
+          walk(c, depth + 1);
+          spaced.push(block ? '\n' : ' '); if (block) tight.push('\n');
+        }
+      }
+    };
+    if (root) walk(root, 0);
+    const fix = s => s.join('').slice(0, RAW_MAX).replace(/＠/g, '@')
+      .replace(/\s*[\[\(\{<]\s*(?:at|@)\s*[\]\)\}>]\s*/gi, '@').replace(/\s*[\[\(\{<]\s*dot\s*[\]\)\}>]\s*/gi, '.');
+    return { tight: fix(tight), spaced: fix(spaced) };
+  }
+
+  const ldWalk = (o, fn, depth = 0) => {
+    if (!o || typeof o !== 'object' || depth > 14) return;
+    if (Array.isArray(o)) { for (const x of o) ldWalk(x, fn, depth + 1); return; }
+    for (const k in o) { fn(k, o[k], o); if (o[k] && typeof o[k] === 'object') ldWalk(o[k], fn, depth + 1); }
+  };
+  function ldMain(o, S) {
+    ldWalk(o, (k, v, obj) => {
+      if (k === 'telephone') [].concat(v).forEach(t => typeof t === 'string' && addPhone(S, t, 3));
+      else if (k === 'email') [].concat(v).forEach(t => typeof t === 'string' && addEmail(S, t, 3));
+      else if (k === 'sameAs') [].concat(v).forEach(u => typeof u === 'string' && addSoc(S, u, 10));
+      else if (k === 'streetAddress' && typeof v === 'string') {
+        S.addr.add([v, obj.addressLocality, obj.addressRegion, obj.postalCode, (obj.addressCountry && obj.addressCountry.name) || obj.addressCountry]
+          .filter(x => x && typeof x === 'string').join(', '));
+      } else if (k === 'address' && typeof v === 'string' && v.length > 10 && v.length < 220) S.addr.add(v.trim());
+    });
+  }
+
+  const REVEAL_ATTR = '[data-phone],[data-tel],[data-telephone],[data-mobile],[data-number],[data-whatsapp],[data-wa],[data-email],[data-mail],[data-contact],[data-wa-number],[data-whatsapp-number]';
+  const PHONE_CTX = '[class*=phone],[class*=Phone],[id*=phone],[class*=contact-number],[class*=contact-no],[aria-label*=hone],[title*=hone]';
+  const PLAIN_STOP = /^(us|me|you|them|it|him|her|look|find|visit|here|there|online|available|located|based|stay|meet|arrive|start|open|is|are|be|or|and)$/; // "find us at acme dot com"
+
+  function extract(html, pageUrl, S, isContact) {
+    S.onContact = !!isContact;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const raw = (html.length > RAW_MAX ? html.slice(0, RAW_MAX) : html).replace(/\\\//g, '/').replace(/\\u0040/gi, '@').replace(/\\u002f/gi, '/');
+    const root = doc.documentElement, links = [];
+    const info = { links, textLen: 0, anchors: 0, spa: false, lang: '', shopify: false };
+    info.lang = ((root && root.getAttribute && root.getAttribute('lang')) || '').toLowerCase();
+    info.shopify = /cdn\.shopify\.com|Shopify\.theme/.test(raw.slice(0, 300000));
+    info.spa = /<div id=["'](?:root|app|__next|__nuxt|___gatsby)["'][^>]*>\s*<\/div>/i.test(raw);
+    const anchors = [...doc.querySelectorAll('a[href]')];
+    info.anchors = anchors.length;
+
+    const pushLink = (h, s0) => {
+      try {
+        const u = new URL(h, pageUrl);
+        u.hash = '';
+        if (!/^https?:$/.test(u.protocol) || /\.(pdf|jpe?g|png|gif|webp|zip|svg|css|js|mp4|mp3|docx?|xlsx?)$/i.test(u.pathname)) return;
+        const host = u.hostname.toLowerCase().replace(/^www\./, '');
+        const s = Math.max(score(u.pathname), s0 || 0);
+        if (s < 3) return;
+        if (host === S.site || (s >= 9 && regDomain(host) === S.reg)) links.push({ url: u.href, score: s, textScore: s0 || 0 });
+      } catch (e) {}
+    };
+
+    // -- Country hints first, so phones on this very page parse with the right country
+    langHint(S, info.lang);
+    const lds = [];
+    doc.querySelectorAll('script[type="application/ld+json"]').forEach(s => {
+      const t = s.textContent || '';
+      try { lds.push(JSON.parse(t)); } catch (e) { lds.push(t); }
+    });
+    lds.forEach(o => typeof o === 'object' && ldWalk(o, (k, v) => {
+      if (k === 'addressCountry') { const c = countryCode(typeof v === 'string' ? v : v && v.name); if (c) bump(S.hint.ld, c); }
+    }));
+    doc.querySelectorAll('meta[property$="country_name"],meta[name$="country_name"],meta[name="geo.country"]').forEach(m => { const c = countryCode(m.getAttribute('content')); if (c) bump(S.hint.ld, c); });
+    if (L) for (const a of anchors) {
+      const h = (a.getAttribute('href') || '').trim();
+      if (!/^(tel|callto):\s*(\+|00)/i.test(h)) continue;
+      try { const p = L.parsePhoneNumberFromString(safeDec(h.replace(/^[a-z]+:\s*/i, '')).replace(/^00/, '+')); if (p && p.isValid() && p.country) bump(S.hint.cc, p.country); } catch (e) {}
+    }
+
+    // -- 1) Obfuscated emails: Cloudflare (attr + href), data-user/domain, reversed text, base64, JS concatenation
+    doc.querySelectorAll('[data-cfemail]').forEach(e => addEmail(S, cf(e.getAttribute('data-cfemail') || ''), 3));
+    for (const m of raw.matchAll(/email-protection#([0-9a-f]{6,})/gi)) addEmail(S, cf(m[1]), 3);
+    doc.querySelectorAll('[data-user][data-domain],[data-name][data-domain]').forEach(e =>
+      addEmail(S, (e.getAttribute('data-user') || e.getAttribute('data-name')) + '@' + e.getAttribute('data-domain'), 3));
+    doc.querySelectorAll('[style*="bidi-override"],[style*="rtl"]').forEach(e => {
+      const r = [...(e.textContent || '')].reverse().join('');
+      emailsIn(r, x => addEmail(S, x, 2));
+    });
+    for (const m of raw.matchAll(/atob\(\s*["']([A-Za-z0-9+\/=]{12,})["']\s*\)/g)) {
+      try { emailsIn(atob(m[1]), x => addEmail(S, x, 1)); } catch (x) {}
+    }
+    for (const m of raw.matchAll(/["']([\w.+-]+)["']\s*\+\s*["']@["']\s*\+\s*["']([\w.-]+\.[a-z]{2,})["']/gi)) addEmail(S, m[1] + '@' + m[2], 1);
+
+    // -- 2) Structured data: JSON-LD, microdata, meta tags, rel=me
+    lds.forEach(o => {
+      if (typeof o === 'object') return ldMain(o, S);
+      for (const m of o.matchAll(/"telephone"\s*:\s*"([^"]+)"/g)) addPhone(S, m[1], 3);
+      for (const m of o.matchAll(/"email"\s*:\s*"([^"]+)"/g)) addEmail(S, m[1], 3);
+      for (const m of o.matchAll(/https?:[^"'\s\\]+/g)) addSoc(S, m[0], 10);
+    });
+    doc.querySelectorAll('[itemprop=telephone]').forEach(e => addPhone(S, e.getAttribute('content') || e.textContent, 3));
+    doc.querySelectorAll('[itemprop=email]').forEach(e => addEmail(S, e.getAttribute('content') || e.textContent, 3));
+    doc.querySelectorAll('meta[property],meta[name]').forEach(m => {
+      const k = (m.getAttribute('property') || m.getAttribute('name') || '').toLowerCase(), v = m.getAttribute('content') || '';
+      if (/email/.test(k)) addEmail(S, v, 3);
+      else if (/phone|telephone/.test(k)) addPhone(S, v, 3);
+      else if (/street[-_]?address/.test(k)) S.addr.add(v);
+      else if (/^twitter:(site|creator)$/.test(k) && /^@\w+$/.test(v)) addSoc(S, 'https://twitter.com/' + v.slice(1), 7);
+      else if (/article:publisher|og:see_also/.test(k)) addSoc(S, v, 7);
+    });
+    doc.querySelectorAll('link[rel~=me],link[rel=author],a[rel~=me]').forEach(l => addSoc(S, l.getAttribute('href') || '', 8));
+
+    // -- 3) Contact data attributes
+    doc.querySelectorAll(REVEAL_ATTR).forEach(e => {
+      for (const a of e.attributes) {
+        const n = a.name.replace(/^data-/, ''), v = a.value;
+        if (/^(whatsapp|wa|wa-number|whatsapp-number)$/.test(n)) addWa(S, v);
+        else if (/^(email|mail)$/.test(n) || /@/.test(v)) addEmail(S, v, 3);
+        else if (/^(phone|tel|telephone|mobile|number|contact)$/.test(n) && /^[+\d][\d\s().-]{6,}$/.test(v.trim())) addPhone(S, v, 3);
+      }
+    });
+
+    // -- 4) Raw HTML + inline JS configs
+    for (const m of raw.matchAll(/mailto:([^"'?\s>&]+)/gi)) addEmail(S, m[1], 3);
+    for (const m of raw.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\/?\?(?:[^"'\s]*?&(?:amp;)?)?phone=|whatsapp:\/\/send\?phone=)\+?(\d{8,15})/gi)) addWa(S, m[1]);
+    for (const m of raw.matchAll(/["'](?:whatsapp|whatsappNumber|whatsapp_number|wa_number|waNumber)["']\s*[:=]\s*["']\+?([\d\s().-]{8,20})["']/gi)) addWa(S, m[1]);
+    for (const m of raw.matchAll(/["'](?:phone|phoneNumber|phone_number|telephone|tel|mobile|contactNumber|contact_number|support_phone|customerServicePhone)["']\s*[:=]\s*["'](\+?\d[\d\s().-]{6,20})["']/gi)) addPhone(S, m[1], 3);
+    for (const m of raw.matchAll(/["'](?:email|contactEmail|contact_email|supportEmail|support_email|mail)["']\s*[:=]\s*["']([^"'\s]+@[^"'\s]+)["']/gi)) addEmail(S, m[1], 3);
+    for (const m of raw.matchAll(/https?:\/\/(?:[a-z]{2}(?:-[a-z]{2})?\.|www\.|m\.|web\.)?(?:facebook|instagram|linkedin|twitter|x|youtube|tiktok|pinterest|threads|t)\.[a-z.]+\/[^"'\s<>\\)]+/gi)) addSoc(S, m[0], 1);
+    if (S.site) emailsIn(raw, x => {
+      const at = x.indexOf('@'), d = x.slice(at + 1).toLowerCase();
+      if (d.startsWith(S.site) || d.includes('.' + S.site) || regDomain(d.replace(/[^a-z0-9.-].*$/, '')) === S.reg) addEmail(S, x, 3);
+    });
+
+    // -- 5) Links
+    for (const a of anchors) {
+      const h = (a.getAttribute('href') || '').trim(), l = h.toLowerCase();
+      if (l.startsWith('mailto:')) safeDec(h.slice(7)).split('?')[0].split(',').forEach(e => addEmail(S, e, 3));
+      else if (l.startsWith('tel:') || l.startsWith('callto:')) addPhone(S, h.replace(/^[a-z]+:/i, ''), 3);
+      else if (/chat\.whatsapp\.com/i.test(h)) addWaGroup(S, h);
+      else if (/^https?:\/\/(?:www\.)?wa\.me\/message\//i.test(h)) S.wa.set('m:' + h, h.replace(/[?#].*$/, ''));
+      else if (!/^(javascript|sms|#|data:)/i.test(l)) {
+        if (SOC_HINT.test(h)) addSoc(S, h, a.closest(CHROME_SEL) ? 6 : 4);
+        const t = (a.textContent || '').slice(0, 80);
+        pushLink(h, Math.max(score(t), score(a.getAttribute('title') || ''), score(a.getAttribute('aria-label') || '')));
+      }
+    }
+    doc.querySelectorAll('iframe[src],frame[src]').forEach(f => pushLink(f.getAttribute('src'), 0));
+    doc.querySelectorAll('address,[itemprop=address]').forEach(e => {
+      const t = (e.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length > 10 && t.length < 220) S.addr.add(t);
+    });
+
+    // -- 6) Numbers next to a phone icon / inside a .phone block count as labelled
+    doc.querySelectorAll(PHONE_CTX).forEach(el => {
+      const target = !el.children.length && !(el.textContent || '').trim() && el.parentElement ? el.parentElement : el;
+      const t = (target.textContent || '').slice(0, 200);
+      for (const m of t.matchAll(PH_CAND)) addPhone(S, m[0], 2);
+    });
+
+    // -- 7) Visible text
+    const { tight, spaced } = texts(doc.body);
+    info.textLen = spaced.replace(/\s+/g, ' ').trim().length;
+    const seenSpaced = [];
+    emailsIn(spaced, x => { const e = addEmail(S, x, 2); if (e) seenSpaced.push(e); });
+    emailsIn(tight, x => {
+      const e = cleanEmail(x);
+      if (!e || seenSpaced.includes(e)) return;
+      const [lp, dp] = e.split('@');
+      // "Salessales@acme.com" (label glued on) when "sales@acme.com" was already seen with spacing
+      if (seenSpaced.some(s => { const [sl, sd] = s.split('@'); return sd === dp && sl !== lp && (lp.endsWith(sl) || lp.startsWith(sl)); })) return;
+      addEmail(S, x, 2);
+    });
+    for (const m of spaced.matchAll(/\b([a-z0-9._%+-]{2,40})\s+(?:at|AT)\s+([a-z0-9-]{2,40}(?:\s+(?:dot|DOT)\s+[a-z0-9-]{2,20}){1,3})\b/g)) {
+      if (!PLAIN_STOP.test(m[1])) addEmail(S, m[1] + '@' + m[2].replace(/\s+(?:dot|DOT)\s+/g, '.'), 2);
+    }
+    for (const m of spaced.matchAll(/whats\s?app\W{0,15}((?:\+|00)?\d[\d (). -]{7,18}\d)/gi)) addWa(S, m[1]);
+    phonesInText(S, spaced, 1);
+    S.onContact = false;
+    return info;
+  }
+
+  // ==========================================================================
+  // 7) CRAWLER
+  // ==========================================================================
+  const REDIR = /<meta[^>]+http-equiv=["']refresh["'][^>]+url=['"]?([^"'>\s]+)|(?:window\.|top\.)?location(?:\.href|\.replace\()?\s*=?\s*\(?["']([^"']+)["']/i;
+  const SOFT404 = /<title[^>]*>[^<]{0,80}(\b404\b|page not found|not found|nicht gefunden|no encontrad|introuvable|non trovata|niet gevonden|não encontrad)/i;
+  const LOC_RE = /<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)/g;
+  const GUESS_BASE = ['/contact', '/contact-us', '/contactus', '/about', '/about-us'];
+  const GUESS_LANG = {
+    de: ['/kontakt', '/impressum'], at: ['/kontakt', '/impressum'], ch: ['/kontakt', '/impressum'], pl: ['/kontakt'], cz: ['/kontakt'],
+    se: ['/kontakt'], no: ['/kontakt'], dk: ['/kontakt'], fi: ['/yhteystiedot'], fr: ['/nous-contacter', '/contact'], es: ['/contacto'],
+    mx: ['/contacto'], ar: ['/contacto'], it: ['/contatti'], pt: ['/contactos', '/contato'], br: ['/contato', '/fale-conosco'],
+    vn: ['/lien-he'], vi: ['/lien-he'], tr: ['/iletisim'], id: ['/kontak', '/hubungi-kami'], hu: ['/kapcsolat'], ja: ['/contact'], jp: ['/contact']
+  };
+
+  function newState(domain, cfg, signal) {
+    return {
+      domain, cfg, signal, deadline: Date.now() + cfg.budgetMs,
+      host: '', site: '', reg: '', brand: '', origin: '', homeKey: '',
+      emails: new Map(), phones: new Map(), wa: new Map(), soc: {}, addr: new Set(),
+      hint: { tld: null, lang: new Map(), langOnly: new Map(), ld: new Map(), cc: new Map() },
+      seen: new Set(), pool: new Map(), pages: 0, attempts: 0, renderPages: 0,
+      contact: null, onContact: false, blocked: false, shell: false, rendered: false, homeErr: null, discovery: null,
+      missed: [], renderBlocked: false   // contact-like pages a bot check / slowness kept from the crawler; a browser check that never let us in
+    };
+  }
+  function setHost(S, url) {
+    const u = new URL(url);
+    S.host = u.hostname.toLowerCase(); S.site = S.host.replace(/^www\./, ''); S.reg = regDomain(S.site);
+    S.brand = S.reg.split('.')[0]; S.origin = u.origin; S.hint.tld = tldCountry(S.site);
+  }
+  const mainEmail = S => [...S.emails.values()].some(e => e.conf >= 2);
+  const mainPhone = S => [...S.phones.values()].some(p => p.conf >= 2) || S.wa.size > 0;
+
+  function take(S, links, kind) {
+    for (const l of links) {
+      const k = ukey(l.url);
+      if (S.seen.has(k)) continue;
+      const cur = S.pool.get(k);
+      if (!cur || cur.score < l.score) S.pool.set(k, { url: l.url, score: l.score, text: Math.max(l.textScore || 0, cur ? cur.text : 0), kind: cur && cur.kind === 'link' ? 'link' : kind });
+    }
+    if (S.pool.size > 400) [...S.pool].sort((a, b) => a[1].score - b[1].score).slice(0, S.pool.size - 400).forEach(([k]) => S.pool.delete(k));
+  }
+  function pickNext(S) {
+    let best = null, bk = null;
+    const haveEmail = mainEmail(S);
+    for (const [k, v] of S.pool) {
+      if (S.seen.has(k) || (v.kind === 'guess' && S.contact) || (v.score < 5 && haveEmail)) { S.pool.delete(k); continue; }
+      if (!best || v.score > best.score) { best = v; bk = k; }
+    }
+    if (best) { S.pool.delete(bk); S.seen.add(bk); }
+    return best;
+  }
+  // Valuable pages (contact/about/advertise, score >= 5) are always read; weak ones only while no email is known
+  // (see pickNext). This only cuts a Fast/Smart crawl short once everything important is already in hand.
+  const enough = S => !S.cfg.exhaustive && S.pages >= 4 && !!S.contact && mainEmail(S) && mainPhone(S);
+  const outOfBudget = S => S.signal.aborted || Date.now() > S.deadline || S.pages >= S.cfg.maxPages || S.attempts >= S.cfg.maxAttempts;
+
+  async function fetchHome(S) {
+    const d = S.domain;
+    const race = (urls, timeout) => new Promise(resolve => {
+      const ctl = new AbortController(), sig = anyOf([ctl.signal, S.signal]);
+      let left = urls.length, blocked = null;
+      const errs = [];
+      urls.forEach(u => fetchPage(u, timeout, sig).then(p => {
+        if (p.ok) { resolve(p); ctl.abort(); return; } // first good answer wins, cancel the other
+        if (p.blocked) blocked = blocked || p; else errs.push(p);
+        if (!--left) resolve(blocked || { ok: false, errs });
+      }));
+    });
+    let home = await race(['https://' + d, 'https://www.' + d], S.cfg.homeTimeout);
+    const allTimeout = r => !r.ok && !r.blocked && r.errs.length && r.errs.every(e => e.err === 'timeout');
+    if (!home.ok && !home.blocked && !S.signal.aborted && (home.errs.some(e => e.status >= 500) || allTimeout(home))) {
+      // one more go for slow or flaky servers (heavy homepages often need >10s)
+      if (!allTimeout(home)) await sleep(1200);
+      home = await race(['https://' + d, 'https://www.' + d], Math.round(S.cfg.homeTimeout * 1.5));
+    }
+    // http:// only if https failed fast (SSL/DNS/refused) - a host that hangs on 443 rarely answers on 80
+    if (!home.ok && !home.blocked && !S.signal.aborted && !home.errs.every(e => e.err === 'timeout')) {
+      const h2 = await race(['http://' + d, 'http://www.' + d], Math.min(8000, S.cfg.homeTimeout));
+      if (h2.ok || h2.blocked) home = h2;
+    }
+    return home;
+  }
+
+  async function discover(S) {
+    const T = 5000, big = 3 * 1024 * 1024;
+    const get = (u, anyType) => fetchPage(u, T, S.signal, { accept: '*/*', anyType, maxBytes: big }).then(r => (r.ok ? r.html : ''));
+    const fromMap = xml => {
+      let n = 0;
+      for (const m of xml.matchAll(LOC_RE)) {
+        if (++n > 20000) break;
+        try {
+          const u = new URL(m[1]);
+          if (u.hostname.replace(/^www\./, '') !== S.site || /\.xml(\.gz)?$/i.test(u.pathname)) continue;
+          const sc = score(u.pathname);
+          if (sc >= 3) take(S, [{ url: u.href, score: sc }], 'sitemap');
+        } catch (e) {}
+      }
+    };
+    const o = S.origin;
+    const [robots, wp, ...xmls] = await Promise.all([
+      get(o + '/robots.txt'), get(o + '/wp-json/wp/v2/pages?per_page=100&_fields=link,title', true),
+      ...['/sitemap.xml', '/wp-sitemap.xml', '/sitemap_index.xml', '/page-sitemap.xml'].map(p => get(o + p))
+    ]);
+    try {
+      for (const p of JSON.parse(wp) || []) {
+        const sc = score(new URL(p.link).pathname + ' ' + ((p.title && p.title.rendered) || ''));
+        if (sc >= 3) take(S, [{ url: p.link, score: sc }], 'sitemap');
+      }
+    } catch (e) {}
+    xmls.forEach(fromMap);
+    if (outOfBudget(S) || enough(S)) return;
+    const more = await Promise.all([...robots.matchAll(/^sitemap:\s*(\S+)/gim)].map(m => m[1]).filter(u => !/\.gz$/i.test(u)).slice(0, 3).map(u => get(u)));
+    const kids = new Set();
+    xmls.concat(more).forEach(xml => {
+      if (!/<loc/i.test(xml)) return;
+      fromMap(xml);
+      // child sitemaps that list pages (page-sitemap.xml, static.xml), not the product/category ones
+      for (const m of xml.matchAll(/<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+\.xml)/g)) if (/(?:^|[\/_-])(page|pages|static|misc|main)[^\/]*\.xml$/i.test(m[1])) kids.add(m[1]);
+    });
+    if (outOfBudget(S) || enough(S)) return;
+    (await Promise.all([...kids].slice(0, 4).map(u => get(u)))).forEach(fromMap);
+  }
+
+  function addGuesses(S, info) {
+    const tld = S.site.split('.').pop(), lang = (info.lang || '').slice(0, 2);
+    const list = [...new Set([...(GUESS_LANG[tld] || GUESS_LANG[lang] || []), ...(info.shopify ? ['/pages/contact'] : []), ...GUESS_BASE])].slice(0, S.cfg.guesses);
+    take(S, list.map((p, i) => ({ url: S.origin + p, score: 5.6 - i * 0.01 })), 'guess');
+  }
+
+  async function visit(S, item) {
+    S.attempts++;
+    const p = await fetchPage(item.url, S.cfg.pageTimeout, S.signal);
+    if (S.log) S.log('visit', item.url, item.kind, item.score, p.ok ? 'ok ' + p.url : p.err || (p.blocked ? 'blocked' : '?'), p.status || '');
+    if (!p.ok) {
+      // a contact-like page the crawler couldn't read - a bot check, a rate limit, too slow: the browser tries it
+      const unread = p.blocked || p.err === 'timeout' || p.status === 403 || p.status === 429 || p.status >= 500;
+      if (unread && item.score >= 5 && !S.missed.includes(item.url)) S.missed.push(item.url);
+      return;
+    }
+    const fk = ukey(p.url);
+    if (fk === S.homeKey || (fk !== ukey(item.url) && S.seen.has(fk))) return; // redirected home / to a page we already have
+    S.seen.add(fk);
+    if (SOFT404.test(p.html.slice(0, 6000))) return;
+    S.pages++;
+    let path = '';
+    try { path = new URL(p.url).pathname; } catch (e) {}
+    // Contact page = contact-like URL, or a link literally labelled "Contact" (not just "Stay in touch")
+    const cs = Math.max(score(path), item.kind === 'link' && item.text >= 9 ? item.text : 0);
+    const info = extract(p.html, p.url, S, cs >= 6);
+    if (cs >= 6 && (!S.contact || cs > S.contact.score)) S.contact = { url: p.url, score: cs, thin: info.textLen < 500 || info.spa };
+    take(S, info.links, 'link');
+  }
+
+  async function runPool(S) {
+    const inflight = new Set();
+    for (;;) {
+      while (inflight.size < S.cfg.perDomain && !outOfBudget(S) && !enough(S)) {
+        const next = pickNext(S);
+        if (!next) break;
+        const p = visit(S, next).catch(() => {}).finally(() => inflight.delete(p));
+        inflight.add(p);
+      }
+      if (!inflight.size) {
+        if (S.discovery && !outOfBudget(S) && !enough(S)) { const d = S.discovery; S.discovery = null; await d.catch(() => {}); continue; }
+        return;
+      }
+      if (enough(S)) { await Promise.race([Promise.all(inflight), sleep(1500)]); return; } // let paid-for pages land, then stop
+      if (outOfBudget(S)) return;
+      await Promise.race(inflight);
+    }
+  }
+
+  async function crawlFetch(S) {
+    let home = await fetchHome(S);
+    if (S.log) S.log('home', home.ok ? 'ok ' + home.url : home.blocked ? 'blocked ' + home.status : JSON.stringify(home.errs));
+    if (!home.ok) {
+      if (home.blocked) S.blocked = true;
+      else S.homeErr = home.errs || [];
+      return;
+    }
+    if (home.html.length < 3500 && !/<a\s/i.test(home.html)) {
+      const m = REDIR.exec(home.html);
+      if (m) {
+        try {
+          const n = await fetchPage(new URL(m[1] || m[2], home.url).href, S.cfg.homeTimeout, S.signal);
+          if (n.ok) home = n;
+        } catch (e) {}
+      }
+    }
+    setHost(S, home.url);
+    S.homeKey = ukey(home.url); S.seen.add(S.homeKey); S.pages = 1;
+    const info = extract(home.html, home.url, S, false);
+    S.shell = info.textLen < 600 || info.anchors < 8 || (info.spa && info.textLen < 1500);
+    take(S, info.links, 'link');
+    const strong = [...S.pool.values()].some(v => v.score >= 9);
+    if (!strong) addGuesses(S, info);
+    if (S.cfg.sitemaps === 'always' || !strong) S.discovery = discover(S);
+    await runPool(S);
+  }
+
+  // ==========================================================================
+  // 8) BROWSER RENDERING (extension only): decide what is worth a real tab
+  // ==========================================================================
+  function renderPlan(S) {
+    const mode = S.cfg.render;
+    if (!mode) return null;
+    const em = mainEmail(S), ph = mainPhone(S), home = S.origin ? S.origin + '/' : 'https://' + S.domain + '/';
+    if (S.blocked) return { home, more: true };
+    if (!S.host) { // fetch never got the homepage
+      const fast = S.homeErr && S.homeErr.length && !S.homeErr.every(e => e.err === 'timeout');
+      return mode === 'always' && fast ? { home, more: true } : null;
+    }
+    if (S.shell && !(em && ph)) return { home, urls: S.missed.slice(), more: true };
+    if (mode === 'auto') {
+      if (em) return null;
+      const urls = [S.contact && S.contact.thin ? S.contact.url : '', ...S.missed].filter(Boolean).slice(0, 2);
+      return urls.length ? { urls } : null;
+    }
+    // deep, no email yet: the home page in the browser too (a footer / menu JavaScript puts there, links the
+    // crawler never saw), the contact page, the pages the crawler couldn't read, then the best of the rest
+    return !em ? { home, urls: [S.contact && S.contact.url, ...S.missed].filter(Boolean), more: true } : null;
+  }
+
+  async function renderPass(S, R, signal) {
+    const plan = renderPlan(S);
+    if (!plan) return;
+    S.rendered = true;
+    let budget = S.cfg.renderPages;
+    const done = new Set();
+    const one = async (url, isHome) => {
+      budget--; done.add(ukey(url));
+      const p = await R(url, { signal });
+      if (p && p.html && isBlocked(200, null, p.html)) S.renderBlocked = true; // the bot check never let the browser in
+      if (!p || !p.html || isBlocked(200, null, p.html)) return;
+      if (!S.host) setHost(S, p.url);
+      let cs = 0;
+      if (!isHome) { try { cs = score(new URL(p.url).pathname); } catch (e) {} }
+      const info = extract(p.html, p.url, S, cs >= 6);
+      S.renderPages++;
+      if (isHome) { S.blocked = false; take(S, info.links, 'link'); }
+      if (cs >= 6 && (!S.contact || cs >= S.contact.score)) S.contact = { url: p.url, score: cs, thin: false };
+    };
+    if (plan.home) await one(plan.home, true);
+    let urls = (plan.urls || []).slice();
+    if (plan.more) {
+      const extra = [...S.pool.values()].filter(v => v.score >= 6).sort((a, b) => b.score - a.score).map(v => v.url);
+      urls = urls.concat(S.contact ? [S.contact.url] : [], extra);
+    }
+    urls = [...new Set(urls)].filter(u => !done.has(ukey(u))).slice(0, Math.max(0, budget));
+    if (urls.length && !(signal && signal.aborted)) await Promise.all(urls.map(u => one(u, false)));
+  }
+
+  // ==========================================================================
+  // 8b) EMAIL DOMAIN CHECK (opt-in): MX over DNS-over-HTTPS, A/AAAA as the implicit MX (RFC 5321 5.1)
+  // ==========================================================================
+  const DOH = 'https://cloudflare-dns.com/dns-query';
+  const RR = { A: 1, MX: 15, AAAA: 28 };
+
+  // One per run: each domain is asked once, and scans running in parallel share the lookup in flight.
+  // check() gives true (takes mail), false (no such domain, null MX, or no MX/A/AAAA) or null (unknown).
+  // Only false ever moves an email down, so a timeout or a blocked resolver changes nothing.
+  function mxChecker({ endpoint = DOH, timeout = 5000 } = {}) {
+    const cache = new Map();
+    let fails = 0; // transport failures in a row: a blocked or dead resolver stops being asked for the rest of the run
+
+    // [] / [records] for NOERROR, false for NXDOMAIN, null for anything we can't trust
+    async function query(name, type) {
+      if (fails >= 8) return null;
+      let j;
+      try {
+        const r = await fetch(endpoint + '?name=' + encodeURIComponent(name) + '&type=' + type,
+          { signal: timeoutSignal(timeout), credentials: 'omit', headers: { Accept: 'application/dns-json' } });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        j = await r.json();
+      } catch (e) { fails++; return null; }
+      fails = 0;
+      if (j.Status === 3) return false;
+      if (j.Status !== 0) return null; // SERVFAIL, REFUSED...
+      return (j.Answer || []).filter(a => a.type === RR[type]).map(a => String(a.data).trim()); // CNAME hops are dropped
+    }
+
+    async function lookup(d) {
+      const mx = await query(d, 'MX');
+      if (mx === false || mx === null) return mx;
+      if (mx.length) return !mx.every(x => /^\d+\s+\.$/.test(x)); // "0 ." = null MX: the domain takes no mail (RFC 7505)
+      const ip = await Promise.all([query(d, 'A'), query(d, 'AAAA')]);
+      if (ip.some(x => x && x.length)) return true;
+      return ip.includes(null) ? null : false;
+    }
+
+    function check(domain, signal) {
+      const d = String(domain).toLowerCase();
+      let p = cache.get(d);
+      if (!p) {
+        cache.set(d, p = lookup(d).catch(() => null));
+        p.then(v => { if (v === null) cache.delete(d); }); // unknown: a later scan may ask again
+      }
+      if (!signal) return p;
+      // Stop answers at once; the shared lookup keeps going for the other scans waiting on it
+      return new Promise(res => {
+        if (signal.aborted) return res(null);
+        const stop = () => res(null);
+        signal.addEventListener('abort', stop, { once: true });
+        p.then(v => { signal.removeEventListener('abort', stop); res(v); });
+      });
+    }
+    return { check };
+  }
+
+  let sharedMx = null; // used when a caller passes mxCheck: true instead of its own checker
+  async function mxPass(S, mx, signal) {
+    const { hi, lo } = shownEmails(S), dom = e => e.slice(e.indexOf('@') + 1);
+    const doms = [...new Set(hi.concat(lo).map(x => dom(x[0])))];
+    const ok = await Promise.all(doms.map(d => mx.check(d, signal)));
+    if (S.log) doms.forEach((d, i) => S.log('mx', d, ok[i]));
+    const dead = new Set(doms.filter((d, i) => ok[i] === false));
+    S.emails.forEach((v, e) => { if (dead.has(dom(e))) v.noMx = true; });
+  }
+
+  // ==========================================================================
+  // 9) RESULT
+  // ==========================================================================
+  const SOC_KEYS = ['facebook', 'instagram', 'linkedin', 'twitter', 'youtube', 'tiktok', 'telegram', 'pinterest', 'threads'];
+
+  // The emails a result shows: up to 20 main (conf >= 2) and 10 low-confidence
+  function shownEmails(S) {
+    const em = [...S.emails].sort((a, b) => b[1].conf - a[1].conf || (+b[1].own) - (+a[1].own) ||
+      (+ROLE.test(b[0])) - (+ROLE.test(a[0])) || a[1].n - b[1].n);
+    return { hi: em.filter(x => x[1].conf >= 2).slice(0, 20), lo: em.filter(x => x[1].conf < 2).slice(0, 10) };
+  }
+
+  // The one "has contacts" rule: anything the row shows in a contact column counts (emails and phones of
+  // either confidence, WhatsApp, a social profile, the contact page, an address). The status, the
+  // "With contacts" tile, the filter and the exports all follow it. statusOf() is for a site that answered.
+  const len = a => (a ? a.length : 0);
+  const hasContacts = r => !!(r && (len(r.emails) || len(r.emailsLow) || len(r.phones) || len(r.phonesLow) ||
+    len(r.whatsapp) || r.contactPage || r.address || SOC_KEYS.some(k => r[k])));
+  const statusOf = r => (hasContacts(r) ? 'Found' : 'No contacts');
+
+  function finalize(S, ms, mode) {
+    const { hi, lo } = shownEmails(S);
+    const noMx = [...new Set(hi.concat(lo).filter(x => x[1].noMx).map(x => x[0].slice(x[0].indexOf('@') + 1)))];
+    const nums = [...S.phones];
+    const intl = nums.filter(([k]) => !k.startsWith('raw:')).map(([k]) => k.replace(/\D/g, ''));
+    const ph = nums.filter(([k]) => !k.startsWith('raw:') || !intl.some(d => d.endsWith(k.slice(4)) || k.slice(4).endsWith(d)))
+      .sort((a, b) => b[1].conf - a[1].conf || a[1].n - b[1].n);
+    const r = {
+      domain: S.domain, status: '',
+      emails: hi.filter(x => !x[1].noMx).map(x => x[0]),
+      // MX check: a main email whose domain can't receive mail moves to the low list, it is never dropped
+      emailsLow: lo.concat(hi.filter(x => x[1].noMx)).map(x => x[0]),
+      phones: ph.filter(x => x[1].conf >= 2).map(x => x[1].show).slice(0, 15),
+      phonesLow: ph.filter(x => x[1].conf < 2).map(x => x[1].show).slice(0, 10),
+      whatsapp: [...S.wa.values()].slice(0, 10),
+      contactPage: S.contact ? S.contact.url : '',
+      address: [...S.addr].filter(Boolean).slice(0, 2).join(' | '),
+      notes: '', pages: S.pages + S.renderPages, ms, rendered: S.renderPages > 0
+    };
+    SOC_KEYS.forEach(k => { r[k] = S.soc[k] ? bestSoc(S.soc[k]) : ''; });
+    if (noMx.length) r.noMx = noMx; // only set when the MX check ran and failed a domain
+    const notes = [];
+    if (!S.host) {
+      r.status = 'Unreachable';
+      const errs = S.homeErr || [];
+      notes.push(S.blocked ? 'Bot protection detected' : !errs.length ? 'Site did not respond'
+        : errs.every(e => e.err === 'timeout') ? 'Timed out' : errs.some(e => e.status) ? 'HTTP ' + errs.find(e => e.status).status
+        : 'Connection failed (DNS / SSL / offline)');
+      r.notes = notes.join(' · ');
+      return r;
+    }
+    const main = r.emails.length || r.phones.length || r.whatsapp.length, low = r.emailsLow.length || r.phonesLow.length;
+    r.status = statusOf(r);
+    if (S.blocked) notes.push('Bot protection detected');
+    if (r.rendered) notes.push('Read with browser');
+    if (!main && low) notes.push('Only low-confidence contacts');
+    if (noMx.length) notes.push('No mail server: ' + noMx.join(', '));
+    if (!S.contact) notes.push('No dedicated contact page found');
+    // nothing found and part of the site couldn't be read: worth a look by hand
+    if (!main && !low && (S.missed.length || S.renderBlocked)) notes.push(S.renderBlocked ? 'Bot protection kept some pages closed - check by hand' : 'Some pages were too slow or blocked - check by hand');
+    if (!main && !low && mode !== 'deep') notes.push('Try Deep mode'); // no email / phone / WhatsApp yet
+    r.notes = notes.join(' · ');
+    return r;
+  }
+
+  async function scan(domain, opts = {}) {
+    const mode = MODES[opts.mode] ? opts.mode : 'smart', cfg = MODES[mode];
+    const t0 = Date.now(), crawlCtl = new AbortController();
+    const S = newState(domain, cfg, anyOf([opts.signal, crawlCtl.signal]));
+    S.log = opts.log || null; // debug hook used by the benchmark
+    const hard = setTimeout(() => crawlCtl.abort(), cfg.budgetMs + 3000); // hard stop for the fetch phase
+    try { await crawlFetch(S); } catch (e) {} finally { clearTimeout(hard); crawlCtl.abort(); }
+    if (opts.render && !(opts.signal && opts.signal.aborted)) {
+      try { await renderPass(S, opts.render, opts.signal); } catch (e) {}
+    }
+    // opts.mxCheck: true, or a checker from mxChecker() so a whole run shares one cache
+    if (opts.mxCheck && S.emails.size && !(opts.signal && opts.signal.aborted)) {
+      const mx = opts.mxCheck.check ? opts.mxCheck : sharedMx || (sharedMx = mxChecker());
+      try { await mxPass(S, mx, opts.signal); } catch (e) {}
+    }
+    return finalize(S, Date.now() - t0, mode);
+  }
+
+  // Single page, no network: used by the fixture tests
+  function extractPage(html, url) {
+    const S = newState(new URL(url).hostname.replace(/^www\./, ''), MODES.fast, new AbortController().signal);
+    setHost(S, url); S.pages = 1;
+    const info = extract(html, url, S, false);
+    S.contact = null; void info;
+    return finalize(S, 0, 'fast');
+  }
+
+  // ==========================================================================
+  // 10) CHROME RENDERER: one minimized window, heavy resources blocked, event-driven waits
+  // ==========================================================================
+  function chromeRenderer(maxTabs = 3) {
+    if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.scripting || !chrome.windows) return null;
+    let winP = null, active = 0, ruleSeq = 1000 + Math.floor(Math.random() * 100000);
+    const queue = [];
+    const acquire = () => (active < maxTabs ? (active++, Promise.resolve()) : new Promise(r => queue.push(r)));
+    const release = () => { const n = queue.shift(); if (n) n(); else active--; };
+    const win = () => winP || (winP = chrome.windows.create({ url: 'about:blank', state: 'minimized', focused: false }).then(w => w.id).catch(() => -1));
+    const dnr = chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules ? chrome.declarativeNetRequest : null;
+
+    async function blockHeavy(tabId) {
+      if (!dnr) return 0;
+      const id = ++ruleSeq;
+      try {
+        await dnr.updateSessionRules({ removeRuleIds: [id], addRules: [{ id, priority: 1, action: { type: 'block' }, condition: { tabIds: [tabId], resourceTypes: ['image', 'media', 'font'] } }] });
+        return id;
+      } catch (e) { return 0; }
+    }
+    function waitLoad(tabId, timeout, signal) {
+      return new Promise(resolve => {
+        let saw = false;
+        const fn = (id, info) => {
+          if (id !== tabId) return;
+          if (info.status === 'loading') saw = true;
+          else if (info.status === 'complete' && saw) finish(true);
+        };
+        const onAbort = () => finish(false);
+        const t = setTimeout(() => finish(false), timeout);
+        function finish(v) { clearTimeout(t); chrome.tabs.onUpdated.removeListener(fn); if (signal) signal.removeEventListener('abort', onAbort); resolve(v); }
+        chrome.tabs.onUpdated.addListener(fn);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    async function render(url, { signal, timeout = 15000 } = {}) {
+      await acquire();
+      let tab = null, rule = 0;
+      try {
+        if (signal && signal.aborted) return null;
+        for (let attempt = 0; attempt < 2 && !tab; attempt++) {
+          const wid = await win();
+          try { tab = await chrome.tabs.create(wid > 0 ? { url: 'about:blank', active: false, windowId: wid } : { url: 'about:blank', active: false }); }
+          catch (e) { winP = null; }
+        }
+        if (!tab) return null;
+        rule = await blockHeavy(tab.id);
+        const loaded = waitLoad(tab.id, timeout, signal);
+        await chrome.tabs.update(tab.id, { url });
+        await loaded; // on timeout we still read whatever has rendered
+        if (signal && signal.aborted) return null;
+        // A bot check ("Just a moment…", Imunify, Sucuri, SiteGround …) lets a real browser through by itself
+        // in a few seconds, then shows the site: wait for that (up to 15 s) instead of reading the check page.
+        // Asked by polling, so a reload in between can't be missed; mid-navigation counts as "still checking".
+        const until = Date.now() + 15000;
+        while (Date.now() < until && !(signal && signal.aborted)) {
+          let checking = true;
+          try {
+            const [c] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: pageIsCheck, args: [CH_TITLE.source, CH_200.source] });
+            checking = !!(c && c.result);
+          } catch (e) { /* the page is changing */ }
+          if (!checking) break;
+          await sleep(1000);
+        }
+        if (signal && signal.aborted) return null;
+        const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: pageGrab });
+        return r && r.result && r.result.html ? r.result : null;
+      } catch (e) {
+        if (/window/i.test(String(e))) winP = null;
+        return null;
+      } finally {
+        if (tab) chrome.tabs.remove(tab.id).catch(() => {});
+        if (rule && dnr) dnr.updateSessionRules({ removeRuleIds: [rule] }).catch(() => {});
+        release();
+      }
+    }
+    async function close() {
+      if (!winP) return;
+      const id = await winP;
+      winP = null;
+      if (id > 0) chrome.windows.remove(id).catch(() => {});
+    }
+    return { render, close };
+  }
+
+  // Runs inside the rendered page: is it (still) a bot check? The same test isBlocked() makes of a page that
+  // answered (a check page is small). Must be self-contained (the patterns come as args).
+  function pageIsCheck(title, body) {
+    if (document.readyState === 'loading') return true;
+    const html = document.documentElement ? document.documentElement.outerHTML : '';
+    if (html.length < 60000 && new RegExp(title, 'i').test('<title>' + document.title + '<')) return true;
+    return html.length < 30000 && new RegExp(body, 'i').test(html);
+  }
+
+  // Runs inside the rendered page. Must be self-contained.
+  async function pageGrab() {
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+    let last = -1;
+    for (let i = 0; i < 4; i++) {
+      const n = document.body ? document.body.innerText.length : 0;
+      if (n === last && n > 200) break;
+      last = n;
+      await wait(500);
+    }
+    // Click "show phone / reveal email" buttons, found via text nodes (cheap even on huge pages)
+    if (document.body) {
+      const re = /(show|reveal|view|click to|see).{0,14}(phone|number|email|e-mail|contact|mobile)/i;
+      const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let n, clicks = 0;
+      while ((n = tw.nextNode()) && clicks < 10) {
+        const t = n.data.trim();
+        if (t.length && t.length < 40 && re.test(t)) {
+          const el = n.parentElement && n.parentElement.closest('button,a,[role=button],[onclick],span,div');
+          if (el) { try { el.click(); clicks++; } catch (e) {} }
+        }
+      }
+      window.scrollTo(0, document.body.scrollHeight);
+      await wait(700);
+    }
+    const extra = [];
+    const walk = root => root.querySelectorAll('*').forEach(e => { if (e.shadowRoot) { extra.push(e.shadowRoot.innerHTML); walk(e.shadowRoot); } });
+    walk(document);
+    document.querySelectorAll('iframe').forEach(f => { try { extra.push(f.contentDocument.documentElement.outerHTML); } catch (e) {} });
+    return { html: document.documentElement.outerHTML + '<div>' + extra.join('') + '</div>', url: location.href };
+  }
+
+  return { scan, extractPage, isBlocked, score, MODES, WORKERS, SOC_KEYS, hasContacts, statusOf, chromeRenderer, mxChecker, setFetch, version: '3.2.0' };
+})();

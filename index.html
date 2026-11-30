@@ -1,14 +1,68 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title></title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Anil Kumar | Automation Specialist building AI tools for SEO teams</title>
+    <meta
+      name="description"
+      content="Anil Kumar builds automation and AI tools for SEO teams: Vefogix Studio (a 25-tool desktop suite with the Vex AI assistant), a 17-tool web platform and 6 Chrome extensions. Automation Specialist at Apex Web Cube, Jaipur."
+    />
+    <link rel="canonical" href="https://anilkumar-dev.vercel.app/" />
+    <meta name="author" content="Anil Kumar" />
+    <meta name="theme-color" content="#0b0c0e" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f3f4f0" media="(prefers-color-scheme: light)" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+
+    <meta property="og:type" content="profile" />
+    <meta property="og:site_name" content="Anil Kumar" />
+    <meta property="og:title" content="Anil Kumar | Automation Specialist" />
+    <meta property="og:description" content="Automation and AI tools for SEO teams: desktop suite, web platform and Chrome extensions." />
+    <meta property="og:url" content="https://anilkumar-dev.vercel.app/" />
+    <meta property="og:image" content="https://anilkumar-dev.vercel.app/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="profile:first_name" content="Anil" />
+    <meta property="profile:last_name" content="Kumar" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Anil Kumar | Automation Specialist" />
+    <meta name="twitter:description" content="Automation and AI tools for SEO teams: desktop suite, web platform and Chrome extensions." />
+    <meta name="twitter:image" content="https://anilkumar-dev.vercel.app/og.png" />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Person",
+        "name": "Anil Kumar",
+        "jobTitle": "Automation Specialist",
+        "url": "https://anilkumar-dev.vercel.app/",
+        "image": "https://anilkumar-dev.vercel.app/og.png",
+        "email": "mailto:anilkumar.dev7834@gmail.com",
+        "worksFor": { "@type": "Organization", "name": "Apex Web Cube" },
+        "address": { "@type": "PostalAddress", "addressLocality": "Jaipur", "addressRegion": "Rajasthan", "addressCountry": "IN" },
+        "alumniOf": { "@type": "CollegeOrUniversity", "name": "Poornima University" },
+        "knowsAbout": ["Automation", "AI tools", "SEO", "Python", "React", "Next.js", "Node.js", "Electron", "Chrome extensions"],
+        "sameAs": ["https://github.com/aniljasel", "https://www.linkedin.com/in/-anil-kumar", "https://medium.com/@aniljasel", "https://codepen.io/aniljasel"]
+      }
+    </script>
+
+    <!-- Theme before first paint (no flash): saved choice, else system preference. -->
+    <script>
+      (function () {
+        var t = null
+        try { t = localStorage.getItem('theme') } catch (e) {}
+        if (t !== 'light' && t !== 'dark') t = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+        document.documentElement.setAttribute('data-theme', t)
+      })()
+    </script>
   </head>
-  <body>
+  <body class="grain">
+    <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[80] focus:rounded-full focus:bg-accent focus:px-4 focus:py-2 focus:text-on-accent">Skip to content</a>
     <div id="root"></div>
+    <noscript>
+      <p style="padding:24px;font-family:system-ui">Anil Kumar, Automation Specialist at Apex Web Cube, Jaipur. Email: anilkumar.dev7834@gmail.com. Please enable JavaScript to view the full portfolio.</p>
+    </noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

@@ -1,33 +1,30 @@
 {
   "name": "anilkumar.dev",
   "private": true,
-  "version": "0.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview",
-    "server": "node server.js",
-    "server:dev": "nodemon server.js"
+    "preview": "vite preview"
   },
   "dependencies": {
-    "@splinetool/react-spline": "^4.1.0",
-    "@splinetool/runtime": "^1.10.96",
-    "cors": "^2.8.5",
-    "dotenv": "^17.2.2",
-    "express": "^5.1.0",
-    "gsap": "^3.13.0",
-    "node-fetch": "^3.3.2",
-    "pdfjs-dist": "^5.4.54",
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "jsdom": "^29.1.1",
+    "linkedom": "^0.18.15",
+    "motion": "^14.14.0",
+    "openai": "^7.65.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
-    "react-router-dom": "^7.8.1",
-    "react-tsparticles": "^2.12.2",
-    "tsparticles-slim": "^2.12.0"
+    "react-router-dom": "^7.18.7",
+    "simple-icons": "^16.38.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.33.0",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^5.0.0",
@@ -35,9 +32,7 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.20",
     "globals": "^16.3.0",
-    "nodemon": "^3.1.10",
-    "rollup-plugin-visualizer": "^6.0.5",
-    "vite": "^7.1.2",
-    "vite-plugin-compression": "^0.5.1"
+    "tailwindcss": "^4.3.5",
+    "vite": "^7.1.2"
   }
 }

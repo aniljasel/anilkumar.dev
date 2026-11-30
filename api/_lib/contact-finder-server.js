@@ -158,20 +158,42 @@ function needsSpecParser(html) {
 }
 class HybridDOMParser {
   parseFromString(html, type) {
-    if (!needsSpecParser(html)) return fastParser.parseFromString(html, type)
+    // Without jsdom (it failed to load), linkedom reads every page: a broken page may lose some text.
+    if (!specParser || !needsSpecParser(html)) return fastParser.parseFromString(html, type)
     return specParser.parseFromString(html, type)
   }
 }
 
-const ENGINE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'contact-engine')
+// The engine files ship with the function (vercel.json includeFiles). Look next to this file first,
+// then at the project path, so it works however the platform lays the function out.
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ENGINE_DIRS = [
+  path.join(HERE, 'contact-engine'),
+  path.join(HERE, '_lib', 'contact-engine'),
+  path.join(process.cwd(), 'api', '_lib', 'contact-engine'),
+]
+
+export class EngineError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.code = code
+  }
+}
+
 let engine = null
 
 export async function serverEngine() {
   if (engine) return engine
   if (!specParser) {
-    const { JSDOM } = await import('jsdom')
-    specParser = new new JSDOM('').window.DOMParser()
+    try {
+      const { JSDOM } = await import('jsdom')
+      specParser = new new JSDOM('').window.DOMParser()
+    } catch {
+      specParser = null // optional: scans still run on linkedom alone
+    }
   }
+  const dir = ENGINE_DIRS.find((d) => fs.existsSync(path.join(d, 'engine.js')))
+  if (!dir) throw new EngineError('engine_files_missing', `engine files not found (looked in ${ENGINE_DIRS.length} places)`)
   const ctx = {
     TextDecoder, TextEncoder, URL, URLSearchParams, Headers, Response, AbortController, AbortSignal, DOMException,
     ReadableStream, setTimeout, clearTimeout, console, atob, btoa, DOMParser: HybridDOMParser,
@@ -180,7 +202,7 @@ export async function serverEngine() {
   ctx.globalThis = ctx
   vm.createContext(ctx)
   for (const file of ['libphonenumber-max.js', 'tlds.js', 'engine.js']) {
-    vm.runInContext(fs.readFileSync(path.join(ENGINE_DIR, file), 'utf8'), ctx, { filename: file })
+    vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx, { filename: file })
   }
   const cdf = vm.runInContext('CDF', ctx)
   cdf.setFetch(safeFetch)

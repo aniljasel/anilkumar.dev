@@ -43,13 +43,23 @@ export default async function handler(req, res) {
   const domain = cleanDomain(req.body?.domain)
   if (!domain || domain.length > 253 || !DOMAIN_RE.test(domain)) return res.status(400).json({ error: 'Enter a valid domain, like example.com.' })
 
+  // Stop the crawl only if the visitor goes away before the answer is sent. (req 'close' is no good:
+  // it fires as soon as the request body has been read, which aborted every scan on Vercel.)
   const controller = new AbortController()
-  req.on('close', () => controller.abort())
+  res.on('close', () => { if (!res.writableEnded) controller.abort() })
+
+  let engine
   try {
-    const engine = await serverEngine()
+    engine = await serverEngine()
+  } catch (err) {
+    console.error('contact-finder: engine failed to load', err)
+    return res.status(500).json({ error: 'The scanner could not start. Please try again later.', code: err.code || 'engine_load_failed' })
+  }
+  try {
     const result = await engine.scan(domain, { mode: 'fast', signal: controller.signal, mxCheck: engine.mxChecker() })
     return res.status(200).json(result)
-  } catch {
-    return res.status(500).json({ error: 'The scan failed. Please try again.' })
+  } catch (err) {
+    console.error('contact-finder: scan failed', domain, err)
+    return res.status(500).json({ error: 'The scan failed. Please try again.', code: err?.name === 'AbortError' ? 'aborted' : 'scan_error' })
   }
 }

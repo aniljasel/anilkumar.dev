@@ -1,6 +1,16 @@
 {
+  "functions": {
+    "api/contact-finder.js": {
+      "maxDuration": 60,
+      "includeFiles": "api/_lib/contact-engine/**"
+    },
+    "api/chat.js": {
+      "maxDuration": 30
+    }
+  },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/$1" },
+    { "source": "/project", "destination": "/" },
     { "source": "/(.*)", "destination": "/" }
   ]
 }

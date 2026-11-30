@@ -1,54 +1,57 @@
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
+import { defineConfig, loadEnv } from 'vite'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
+import fs from 'node:fs'
+import { pathToFileURL } from 'node:url'
 
-export default defineConfig(async () => {
-  const isProd = process.env.NODE_ENV === 'production';
-  const plugins = [react()];
-
-  if (isProd) {
-    try {
-      const compressionMod = await import('vite-plugin-compression');
-      if (compressionMod.default) {
-        plugins.push(compressionMod.default({ algorithm: 'brotliCompress' }));
-      }
-      
-      if (!process.env.VERCEL) {
-        const { visualizer } = await import('rollup-plugin-visualizer');
-        plugins.push(visualizer({
-          filename: 'dist/stats.html',
-          open: false,
-          gzipSize: true
-        }));
-      }
-    } catch (err) {
-      console.warn('Build optimization plugins failed to load:', err.message);
-    }
-  }
-
+// In `npm run dev`, serve the Vercel serverless functions in api/*.js from the Vite dev server,
+// with the same req.body / res.status().json() shape Vercel provides.
+function devApi() {
+  const loaded = new Map()
   return {
-    plugins,
-    optimizeDeps: {
-      include: ['gsap']
+    name: 'dev-api',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use('/api', async (req, res, next) => {
+        const name = (req.url || '').split('?')[0].replace(/^\/+/, '')
+        const file = path.resolve('api', `${name}.js`)
+        if (!/^[a-z0-9-]+$/.test(name) || !fs.existsSync(file)) return next()
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        try { req.body = raw ? JSON.parse(raw) : {} } catch { req.body = {} }
+        res.status = (code) => { res.statusCode = code; return res }
+        res.json = (data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)) }
+        const mtime = fs.statSync(file).mtimeMs
+        const cached = loaded.get(file)
+        if (!cached || cached.mtime !== mtime) {
+          loaded.set(file, { mtime, mod: await import(`${pathToFileURL(file).href}?t=${mtime}`) })
+        }
+        await loaded.get(file).mod.default(req, res)
+      })
     },
+  }
+}
+
+export default defineConfig(({ mode }) => {
+  // Make server-only keys from .env (e.g. OPENAI_API_KEY) visible to the dev API.
+  Object.assign(process.env, loadEnv(mode, process.cwd(), ''))
+  return {
+    plugins: [react(), tailwindcss(), devApi()],
     build: {
-      target: 'es2019',
-      chunkSizeWarningLimit: 1200,
+      target: 'es2020',
+      cssCodeSplit: true,
+      chunkSizeWarningLimit: 700,
       rollupOptions: {
         output: {
+          // Separate, long-cached vendor files that download in parallel with the app code.
           manualChunks: {
-            vendor: ['react', 'react-dom'],
-          }
-        }
-      }
+            react: ['react', 'react-dom', 'react-router-dom'],
+            motion: ['motion/react'],
+            icons: ['@phosphor-icons/react'],
+          },
+        },
+      },
     },
-    server: {
-      proxy: {
-        '/api': {
-          target: process.env.VITE_PROXY_TARGET || 'http://localhost:3001',
-          changeOrigin: true,
-          secure: false
-        }
-      }
-    }
-  };
-});
+  }
+})
